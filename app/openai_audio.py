@@ -238,11 +238,7 @@ class OpenAIAudioSession:
             candidate = self.items[first]
             if candidate.final is None and not candidate.failed:
                 break
-            del self.successors[self.previous_final], self.items[first]
-            self.previous_final = first
-            self.recent.append(first)
-            self.finished += 1
-            if self.finished > self.submitted:
+            if self.finished >= self.submitted:
                 raise OpenAIUnavailable()
             had_preview = self.preview is not None and self.preview[0] == first
             self.preview = None
@@ -253,6 +249,12 @@ class OpenAIAudioSession:
                 yield "final", candidate.final
             elif had_preview:
                 yield "interim", ""
+            # The only consumer resumes this iterator after queue admission.
+            # Keep the item rooted if Stop cancels a wait for translation space.
+            del self.successors[self.previous_final], self.items[first]
+            self.previous_final = first
+            self.recent.append(first)
+            self.finished += 1
         first = self.successors.get(self.previous_final)
         if first is None:
             first = self.preview[0] if self.preview else next(iter(self.items), None)

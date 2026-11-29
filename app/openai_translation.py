@@ -3,7 +3,7 @@
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
 import httpx
@@ -25,6 +25,7 @@ from app.google_audio import (
 MODEL = "gpt-6-luna"
 RESPONSES_URL = "https://api.openai.com/v1/responses"
 MAX_ACTIVE_RESPONSES = 16
+_HTTP_TRAILER_GRACE_SECONDS = 0.1
 
 
 class OpenAIUnavailable(RuntimeError):
@@ -140,20 +141,17 @@ def validated_response(response: dict) -> TranslationPair:
 class ResponsesHTTP:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
+        self._tails: set[asyncio.Task[None]] = set()
 
-    async def create(self, body: dict, kind: TranscriptKind) -> dict:
+    async def _response(self, body: dict) -> AsyncGenerator[dict, None]:
         async with self.client.stream(
             "POST", RESPONSES_URL, json={**body, "stream": True}
         ) as response:
             if response.status_code != 200:
                 raise OpenAIUnavailable(response.status_code)
             data = []
-            completed = None
-            async for line in response.aiter_lines():
-                # Consume the terminal chunk as well so HTTP/1.1 can reuse
-                # this connection for the next caption.
-                if completed is not None:
-                    continue
+            lines = response.aiter_lines()
+            async for line in lines:
                 if line.startswith("data:"):
                     data.append(line[5:].lstrip(" "))
                 elif not line and data:
@@ -166,13 +164,41 @@ class ResponsesHTTP:
                         completed = event.get("response")
                         if not isinstance(completed, dict):
                             raise TranslationFailure("missing completed response")
+                        yield completed
+                        # Only connection reuse still depends on the HTTP trailer.
+                        async for _ in lines:
+                            pass
+                        return
                     if event.get("type") in {"error", "response.failed"}:
                         raise upstream_error(event)
                     if event.get("type") == "response.incomplete":
                         raise TranslationFailure("incomplete translation")
-            if completed is not None:
-                return completed
         raise OpenAIUnavailable()
+
+    async def _drain(self, stream: AsyncGenerator[dict, None]) -> None:
+        try:
+            async with asyncio.timeout(_HTTP_TRAILER_GRACE_SECONDS):
+                await anext(stream, None)
+        except (TimeoutError, httpx.HTTPError) as exc:
+            diagnostics.event("upstream_close_failed", **diagnostics.error_fields(exc))
+        finally:
+            await stream.aclose()
+
+    async def create(self, body: dict, kind: TranscriptKind) -> dict:
+        if self._tails:
+            # Allow a clean HTTP/1.1 connection back into the pool before reuse.
+            # A slow trailer is closed within the drain's own deadline.
+            await asyncio.wait(self._tails.copy())
+        stream = self._response(body)
+        result = await anext(stream)
+        task = asyncio.create_task(self._drain(stream))
+        self._tails.add(task)
+        task.add_done_callback(self._tails.discard)
+        return result
+
+    async def close(self) -> None:
+        if self._tails:
+            await asyncio.gather(*self._tails)
 
 
 class ResponsesSocket:
@@ -358,7 +384,11 @@ async def openai_translator(
         async with httpx.AsyncClient(
             headers=headers, timeout=None, follow_redirects=False
         ) as client:
-            yield OpenAIPairTranslator(ResponsesHTTP(client), settings)
+            transport = ResponsesHTTP(client)
+            try:
+                yield OpenAIPairTranslator(transport, settings)
+            finally:
+                await transport.close()
         return
     async with openai_socket("wss://api.openai.com/v1/responses", key) as socket:
         transport = ResponsesSocket(socket)

@@ -146,6 +146,10 @@ def test_manifest_pinned_cited_and_all_references_pass_rubric():
 def test_manifest_regex_regressions_for_review_variants():
     by_id = {c["id"]: c["rubric"] for c in load_manifest(MANIFEST_PATH)["clips"]}
 
+    combined = "Turkey is the 37th largest in the world, roughly the size of France and the U.K. combined."
+    assert score_language(combined, by_id["431"]["final_en"], "en")[0]
+    assert "uk" in score_language(combined.replace("U.K.", "Ukraine"), by_id["431"]["final_en"], "en")[1]
+
     # 1. koroy (корой): instrumental inflection matches; unrelated words with кор prefix do not.
     assert score_language("Поверхность покрыта корой толщиной около 70 км", by_id["1827"]["first_ru"], "ru")[0]
     assert score_language(
@@ -568,8 +572,7 @@ async def _run_scripted_browser_case(browser, base_url: str, script_fn: str) -> 
     try:
         page = await context.new_page()
         # Install FakeWS BEFORE harness.js so harness.js wraps FakeWS cleanly.
-        await page.add_init_script(script=_FAKE_WS_INIT_SCRIPT)
-        await page.add_init_script(path=str(HARNESS_PATH))
+        await page.add_init_script(script=_FAKE_WS_INIT_SCRIPT + HARNESS_PATH.read_text())
         await page.goto(f"{base_url}/", wait_until="load", timeout=15_000)
         pcm_b64 = base64.b64encode(bytes(FRAME_BYTES * 20)).decode("ascii")
         return await page.evaluate(
@@ -594,6 +597,7 @@ def test_chromium_regressions_visibility_clipping_timing_and_first_frame_replace
                     long_clip = next(c for c in load_manifest(MANIFEST_PATH)["clips"] if c["id"] == "431")
                     for mode, target_clip, setup_js, expect_ok in (
                         ("control_visible", clip, "", True),
+                        ("wrapped_trailing_space", clip, "document.body.style.fontFamily = 'DejaVu Sans, sans-serif';", True),
                         ("control_long_multiline", long_clip, "", True),
                         ("display_none_ru", clip, "const s = document.createElement('style'); s.textContent = '#live-ru, .result-ru { display: none !important; }'; document.head.append(s);", False),
                         ("visibility_hidden_ru", clip, "const s = document.createElement('style'); s.textContent = '#live-ru, .result-ru { visibility: hidden !important; }'; document.head.append(s);", False),
@@ -695,9 +699,10 @@ def test_chromium_regressions_visibility_clipping_timing_and_first_frame_replace
                             await new Promise(r => setTimeout(r, 30));
 
                             // (a) A replaced synchronously before frame 1 by B; capture frame 1 and frame 2 timestamps.
-                            const tEmitAB = performance.now();
                             window.__TEST_WS__.emit({ type: "interim", en: "Interim A", ru: "Промежуточный А" });
+                            const beforeB = performance.now();
                             window.__TEST_WS__.emit({ type: "interim", en: "Interim B", ru: "Промежуточный Б" });
+                            const afterB = performance.now();
                             const frameProbe = await new Promise((resolve) => {
                                 requestAnimationFrame(() => {
                                     const tRaf1 = performance.now();
@@ -707,26 +712,22 @@ def test_chromium_regressions_visibility_clipping_timing_and_first_frame_replace
                                 });
                             });
 
-                            // (b) C visible at frame 1, replaced by final D via MessageChannel BEFORE frame 2 rAF.
-                            window.__TEST_WS__.emit({ type: "interim", en: "Interim C", ru: "Промежуточный В" });
-                            const clearedBeforeFrame2 = await new Promise((resolve) => {
+                            // Queue D first on frame 2. C is painted on frame 1 and the
+                            // benchmark records C's timestamp after D replaces it.
+                            const replaceAtFrame2 = new Promise((resolve) => {
                                 requestAnimationFrame(() => {
-                                    // Runs in frame 1 right after harness validated C at frame 1.
-                                    const mc = new MessageChannel();
-                                    mc.port1.onmessage = () => {
-                                        window.__TEST_WS__.emit({ type: "final", en: "Final D", ru: "Финал Д" });
-                                    };
-                                    mc.port2.postMessage(null);
                                     requestAnimationFrame(() => {
-                                        // Runs in frame 2 right after harness's nested rAF for C.
+                                        window.__TEST_WS__.emit({ type: "final", en: "Final D", ru: "Финал Д" });
                                         resolve(document.getElementById("live-en").textContent === "");
                                     });
                                 });
                             });
+                            window.__TEST_WS__.emit({ type: "interim", en: "Interim C", ru: "Промежуточный В" });
+                            const clearedBeforeFrame2 = await replaceAtFrame2;
                             await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
                             window.__TEST_WS__.emit({ type: "ended" });
                             const res = await runPromise;
-                            return { res, tEmitAB, frameProbe, clearedBeforeFrame2 };
+                            return { res, beforeB, afterB, frameProbe, clearedBeforeFrame2 };
                         }""",
                     )
                     assert timing_and_replace["clearedBeforeFrame2"] is True
@@ -737,10 +738,10 @@ def test_chromium_regressions_visibility_clipping_timing_and_first_frame_replace
                     assert by_en["Interim A"]["dom_ok"] is False
                     # B was visible at frame 1 -> included, and timestamp was recorded in frame 2 (not frame 1).
                     assert by_en["Interim B"]["dom_ok"] is True
-                    dt_raf1 = timing_and_replace["frameProbe"]["tRaf1"] - timing_and_replace["tEmitAB"]
-                    dt_raf2 = timing_and_replace["frameProbe"]["tRaf2"] - timing_and_replace["tEmitAB"]
+                    dt_raf1 = timing_and_replace["frameProbe"]["tRaf1"] - timing_and_replace["afterB"]
+                    dt_raf2 = timing_and_replace["frameProbe"]["tRaf2"] - timing_and_replace["beforeB"]
                     assert by_en["Interim B"]["raf_ms"] > dt_raf1
-                    assert by_en["Interim B"]["raf_ms"] <= dt_raf2 + 5.0
+                    assert by_en["Interim B"]["raf_ms"] <= dt_raf2 + 0.1
                     # C was visible at frame 1 and replaced ONLY before frame 2 -> MUST stay dom_ok=True!
                     assert by_en["Interim C"]["dom_ok"] is True
                     assert by_en["Final D"]["dom_ok"] is True

@@ -175,8 +175,10 @@ přijatý přepis) skončí rovnou bez `activity_end` a bez varování. Rozhoduj
 skutečný vstup, nikoli zaokrouhlený čas `00:00` nebo detekce ticha.
 
 Při Stop nebo dosažení limitu server uzavře příjem nového audia a odešle
-již přijaté rámce v původním pořadí. Selhání zápisu oznámí jako
-`transcription_incomplete`. Poslední `activity_end` má na odeslání 2 s.
+již přijaté rámce v původním pořadí. Při selhání zápisu ohlásí
+`transcription_incomplete` a dál přijímá výsledky již odeslané řeči po dobu až 5 s.
+Pokud je fronta překladů plná, během zastavování může přijmout až 32 dalších
+potvrzených vět a přeložit je v pořadí. Poslední `activity_end` má na odeslání 2 s.
 Pokud poslední rámec uzavřel úsek už při řeči, server rovnou přijímá zbývající
 výsledky napříč všemi tahy po dobu až 5 s. Potvrzení `generation_complete`
 potřebuje před otevřením dalšího úseku.

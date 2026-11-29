@@ -156,6 +156,43 @@ def test_sequential_streamed_http_captions_reuse_the_same_connection(monkeypatch
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
+@pytest.mark.parametrize("trailer", ["stalled", "disconnected"])
+def test_completed_http_translation_survives_a_missing_chunk_terminator(trailer):
+    async def scenario():
+        calls = []
+        release = asyncio.Event()
+        closed = asyncio.Event()
+
+        class StalledBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                event = {"type": "response.completed", "response": response()}
+                yield ("data: " + json.dumps(event) + "\n\ndata: [DONE]\n\n").encode()
+                if trailer == "stalled":
+                    await release.wait()
+                raise httpx.RemoteProtocolError("incomplete chunked read")
+
+            async def aclose(self):
+                closed.set()
+
+        def handle(request):
+            calls.append(request)
+            return httpx.Response(200, stream=StalledBody())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            transport = ResponsesHTTP(client)
+            translator = OpenAIPairTranslator(transport, DEFAULTS)
+            try:
+                pair = await asyncio.wait_for(translator.translate("Ano.", "final"), 1)
+                assert pair == {"en": "Yes", "ru": "Да"}
+                assert len(calls) == 1
+            finally:
+                release.set()
+                await transport.close()
+            assert closed.is_set()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "data, code",
     [
@@ -854,6 +891,39 @@ def test_failed_realtime_turn_preserves_its_successor_during_stop(
     if successor != "missing":
         expected.append({"type": "final", "en": "EN Druhá.", "ru": "RU Druhá."})
     assert sorted(messages, key=lambda m: m["type"]) == expected
+
+
+def test_stop_retains_repeated_confirmed_items_while_the_translation_queue_is_full(
+    openai_endpoints, monkeypatch
+):
+    client, speech, responses = openai_endpoints
+    monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
+    monkeypatch.setattr(main, "_FINAL_TRANSCRIPT_GRACE_SECONDS", 0.15)
+    with client.websocket_connect("/ws/audio", headers={"origin": "http://testserver"}) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        commit_turns(ws, speech, ["first", "queued", "gap", "b", "c"])
+        ws.portal.call(speech.inbound.put, transcription("first", "completed", transcript="První."))
+        first = ws.portal.call(responses.next_request, "response.create")
+        assert first["input"] == "První."
+        ws.portal.call(speech.inbound.put, transcription("queued", "completed", transcript="Další."))
+        ws.send_json({"type": "stop"})
+        for key in ("c", "b"):
+            ws.portal.call(speech.inbound.put, transcription(key, "completed", transcript="Znovu."))
+        ws.portal.call(speech.inbound.put, transcription("gap", "failed"))
+        assert next_message(ws)["type"] == "interim_reset"
+        # Keep the FIFO full through the Stop deadline. Both distinct repeats
+        # are still required once the blocked first translation makes space.
+        assert next_message(ws)["code"] == "openai_unavailable"
+        ws.portal.call(responses.inbound.put, {
+            "type": "response.completed", "stream_id": first["stream_id"],
+            "response": response(en="EN První.", ru="RU První."),
+        })
+        for text in ("Další.", "Znovu.", "Znovu."):
+            reply_to_final(ws, responses, text)
+        assert terminal_messages(ws) == [
+            {"type": "final", "en": "EN " + text, "ru": "RU " + text}
+            for text in ("První.", "Další.", "Znovu.", "Znovu.")
+        ]
 
 
 @pytest.mark.parametrize(

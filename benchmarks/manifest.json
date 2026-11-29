@@ -343,7 +343,7 @@
           {"name": "num_37", "pattern": "\\b(37(?:th)?|thirty[-\\s]seventh)\\b"},
           {"name": "world", "pattern": "\\b(world(?:'s)?|earth|globe|planet)\\b"},
           {"name": "france", "pattern": "\\bfrance\\b"},
-          {"name": "uk", "pattern": "\\b(united\\s+kingdom|uk|u\\.k\\.|great\\s+britain|britain)\\b"},
+          {"name": "uk", "pattern": "\\b(?:united\\s+kingdom|uk|u\\.k\\.|great\\s+britain|britain)(?!\\w)"},
           {"name": "combined", "pattern": "\\b(combined|together|put\\s+together|jointly)\\b"}
         ],
         "final_ru": [

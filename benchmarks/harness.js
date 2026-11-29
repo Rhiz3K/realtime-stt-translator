@@ -109,10 +109,12 @@
     }
     if (right <= left || bottom <= top) return false;
 
+    // With pre-wrap, Chromium can put a trailing space in its own rectangle
+    // past the scroll edge. Only the painted words need to fit and be visible.
+    const content = node.firstChild;
+    if (content?.nodeType !== Node.TEXT_NODE || content !== node.lastChild) return false;
     const range = document.createRange();
-    range.selectNodeContents(node);
-    const lines = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
-    return lines.length > 0 && lines.every(r => {
+    function visibleRect(r) {
       if (r.left < left - 1 || r.top < top - 1 || r.right > right + 1 || r.bottom > bottom + 1) {
         return false;
       }
@@ -127,7 +129,14 @@
         const hit = document.elementFromPoint(x, cy);
         return !!hit && node.contains(hit);
       });
-    });
+    }
+    for (const word of text.matchAll(/\S+/gu)) {
+      range.setStart(content, word.index);
+      range.setEnd(content, word.index + word[0].length);
+      const rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+      if (!rects.length || !rects.every(visibleRect)) return false;
+    }
+    return true;
   }
 
   function recordPaint(kind, en, ru, wsMs, stillVisible) {

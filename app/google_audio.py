@@ -421,6 +421,8 @@ class _LatestTranslationQueue:
     ) -> _TranslationWork:
         if self._closed:
             raise RuntimeError("translation queue is closed")
+        if kind == "final" and len(self._finals) >= MAX_FINAL_BACKLOG:
+            raise TranslationBacklogFull("final translation backlog is full")
         self.revision += 1
         work = _TranslationWork(
             kind=kind,
@@ -431,8 +433,6 @@ class _LatestTranslationQueue:
             received_at=time.monotonic(),
         )
         if kind == "final":
-            if len(self._finals) >= MAX_FINAL_BACKLOG:
-                raise TranslationBacklogFull("final translation backlog is full")
             self._interim = None
             self._finals.append(work)
             if len(self._finals) == MAX_FINAL_BACKLOG:
@@ -490,6 +490,7 @@ class TranslationCoordinator:
         self._audio_started_at: float | None = None
         self._first_stt_ms: int | None = None
         self._queue = _LatestTranslationQueue()
+        self.stopping_finals: list[str] = []
         self._active_interim: asyncio.Task[None] | None = None
         self._active_interim_in_flight = False
         self._active_work: _TranslationWork | None = None
@@ -553,6 +554,7 @@ class TranslationCoordinator:
         if kind == "interim":
             self._hypotheses += 1
         else:
+            work = self._queue.put(kind, text)
             self._finals_received += 1
         diagnostics.transcript(kind, len(text), self._first_stt_ms)
         if kind == "interim" and len(text) > MAX_TRANSCRIPT_CHARS:
@@ -571,15 +573,11 @@ class TranslationCoordinator:
                     now + INTERIM_DEBOUNCE_SECONDS,
                     self._last_interim_started_at + INTERIM_MIN_INTERVAL_SECONDS,
                 )
-            eligible_at = self._interim_deadline
+            work = self._queue.put(kind, text, self._interim_deadline)
         else:
             self._last_interim_text = ""
             self._interim_deadline = None
             self._last_interim_started_at = float("-inf")
-            eligible_at = None
-
-        work = self._queue.put(kind, text, eligible_at)
-        if kind == "final":
             self._latest_final_revision = work.revision
         if self._active_interim and not self._active_interim.done():
             # Replacing a sleeping debounce is free. Once a paid request is in
@@ -643,6 +641,16 @@ class TranslationCoordinator:
         # existing finals without exceeding the live translation queue bound.
         await self._queue.final_space.wait()
         self.submit("final", text)
+
+    def submit_stopping_final(self, text: str) -> None:
+        # Keep reading provider confirmations and EOF within the Stop deadline
+        # even when translations are temporarily slower than transcription.
+        if not self.stopping_finals and self._queue.final_space.is_set():
+            self.submit("final", text)
+            return
+        if len(self.stopping_finals) >= MAX_FINAL_BACKLOG:
+            raise TranslationBacklogFull("confirmed Stop backlog is full")
+        self.stopping_finals.append(text)
 
     def stop_previews(self) -> None:
         self._closing = True

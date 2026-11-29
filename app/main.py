@@ -142,13 +142,17 @@ def _final_drain_seconds(settings: EndpointSettings) -> float:
     return (MAX_FINAL_BACKLOG + 1) * (2 * settings.final_timeout_seconds + 0.25) + 1
 
 
-def _shutdown_timeout_seconds(settings: EndpointSettings) -> float:
+def _shutdown_timeout_seconds(settings: EndpointSettings, *, audio: bool = True) -> float:
+    windows = 1
+    if audio:
+        # Translation FIFO, Stop confirmations, and OpenAI items behind a missing predecessor.
+        windows = 3 if CAPTION_PROVIDER == "openai" else 2
     return (
         _AUDIO_SEND_TIMEOUT_SECONDS * 2
         + _MAX_QUEUED_AUDIO_SECONDS
         + _FINAL_TRANSCRIPT_GRACE_SECONDS
         + _CONNECTION_CLOSE_TIMEOUT_SECONDS
-        + _final_drain_seconds(settings)
+        + windows * _final_drain_seconds(settings)
         + 5.0
     )
 
@@ -815,7 +819,9 @@ async def _receive_google_transcripts(
                     # Finals from earlier turns can arrive after Stop. Neither
                     # input_transcription.finished nor turn_complete is a flush
                     # acknowledgement for all audio sent to this connection.
-                    if kind == "final" or not stop_requested.is_set():
+                    if kind == "final" and stop_requested.is_set():
+                        coordinator.submit_stopping_final(text)
+                    elif not stop_requested.is_set():
                         coordinator.submit(kind, text)
         except errors.APIError as exc:
             # SDK translates a normal WebSocket EOF into APIError(1000).
@@ -895,15 +901,28 @@ async def _finish_audio_session(
         except TimeoutError:
             buffer.aborted = True
             terminal_error = _TranscriptionIncomplete()
-    terminal_error = terminal_error or coordinator.connection_error()
+    connection_error = coordinator.connection_error()
+    terminal_error = terminal_error or connection_error
     if buffer.failure is not None:
         terminal_error = terminal_error or _TranscriptionIncomplete()
+    # A failed write can leave earlier audio on a still-readable upstream.
+    # Report the unconfirmed tail and give accepted speech its normal Stop grace.
+    await_transcripts = coordinator.has_input and connection_error is None and (
+        terminal_error is None or buffer.failure is not None
+        or isinstance(terminal_error, _TranscriptionIncomplete)
+    )
     if terminal_error is None and coordinator.has_input:
         try:
             await asyncio.wait_for(
                 _end_audio_input(audio_session, send_lock),
                 timeout=_AUDIO_SEND_TIMEOUT_SECONDS,
             )
+        except Exception as exc:
+            terminal_error = exc
+    if await_transcripts:
+        if terminal_error is not None and reported_error is None:
+            reported_error = await _report_terminal_error(sender, terminal_error)
+        try:
             # OpenAI confirms all items. Google requires a clean EOF across all turns.
             watched = {upstream_task}
             if coordinator.disconnected is not None:
@@ -920,20 +939,20 @@ async def _finish_audio_session(
             else:
                 raise _TranscriptionIncomplete()
         except Exception as exc:
-            terminal_error = exc
+            terminal_error = terminal_error or exc
 
     await _cancel_tasks(upstream_task)
-    if isinstance(terminal_error, _TranscriptionIncomplete) and getattr(
+    if isinstance(terminal_error, (_TranscriptionIncomplete, TranslationBacklogFull)) and getattr(
         audio_session, "item_failed", False
     ):
-        # An ordered transcription failure preceded the missing Stop confirmation.
+        # An ordered transcription failure preceded the missing or blocked successor.
         terminal_error = OpenAIUnavailable()
     drain_confirmed = getattr(audio_session, "drain_confirmed_finals", None)
-    confirmed_tail = ()
+    confirmed_tail = coordinator.stopping_finals
     if terminal_error is not None and drain_confirmed is not None:
-        confirmed_tail = tuple(drain_confirmed())
-        if confirmed_tail:
-            coordinator.clear_interim()
+        confirmed_tail.extend(drain_confirmed())
+    if confirmed_tail:
+        coordinator.clear_interim()
     coordinator.stop_previews()
     if reported_error is None and terminal_error is not None:
         reported_error = await _report_terminal_error(sender, terminal_error)
@@ -991,7 +1010,9 @@ async def _receive_openai_transcripts(
             await coordinator.withdraw()
         elif kind == "interim" and not text:
             await coordinator.withdraw()
-        elif kind == "final" or not stop_requested.is_set():
+        elif kind == "final" and stop_requested.is_set():
+            coordinator.submit_stopping_final(text)
+        elif not stop_requested.is_set():
             coordinator.submit(kind, text)
     if failed:
         raise OpenAIUnavailable()
@@ -1100,11 +1121,6 @@ async def _run_audio_session(
                 {"type": "error", "code": "session_limit", "recoverable": True}
             )
         await _cancel_tasks(limit_task, stop_task)
-        # Realtime STT can also hold one bounded window of completed items
-        # behind a missing predecessor. Each still needs its translation time.
-        shutdown_budget = _shutdown_timeout_seconds(settings)
-        if CAPTION_PROVIDER == "openai":
-            shutdown_budget += _final_drain_seconds(settings)
         finish_task = asyncio.create_task(
             asyncio.wait_for(
                 _finish_audio_session(
@@ -1117,7 +1133,7 @@ async def _run_audio_session(
                     terminal_error,
                     buffer,
                 ),
-                timeout=shutdown_budget,
+                timeout=_shutdown_timeout_seconds(settings),
             )
         )
         done, _ = await asyncio.wait(
@@ -1292,7 +1308,7 @@ async def _run_transcript_session(
                     terminal_error,
                     limit_task in done,
                 ),
-                timeout=_shutdown_timeout_seconds(settings),
+                timeout=_shutdown_timeout_seconds(settings, audio=False),
             )
         )
         done, _ = await asyncio.wait(

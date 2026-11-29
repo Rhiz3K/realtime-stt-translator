@@ -1513,8 +1513,9 @@ class StopSequenceSession(FakeGoogleSession):
         return turn()
 
 
+@pytest.mark.parametrize("queued_tail", [False, True])
 def test_stop_after_natural_boundary_waits_for_the_final_beyond_the_activity_gate(
-    google_client, monkeypatch
+    google_client, monkeypatch, queued_tail
 ):
     client, fake = google_client
     monkeypatch.setattr(google_audio.AudioSegmenter, "boundary_after", lambda self, frame: True)
@@ -1524,15 +1525,62 @@ def test_stop_after_natural_boundary_waits_for_the_final_beyond_the_activity_gat
         assert _receive_app_message(ws)["type"] == "ready"
         ws.send_bytes(b"\x40\x1f" * 1600)
         ws.portal.call(asyncio.wait_for, fake.session.end_sent.wait(), 1)
+        if queued_tail:
+            ws.send_bytes(bytes(3200))
         ws.send_json({"type": "stop"})
+        if queued_tail:
+            assert _receive_app_message(ws)["code"] == "transcription_incomplete"
         assert _receive_app_message(ws) == {
             "type": "final", "en": "EN:poslední věta", "ru": "RU:poslední věta"
         }
-        assert _receive_app_message(ws)["type"] == "ended"
+        if queued_tail:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _receive_app_message(ws)
+            assert closed.value.code == 1011
+        else:
+            assert _receive_app_message(ws)["type"] == "ended"
     assert [next(iter(message)) for message in fake.session.sent] == [
         "activity_start", "audio", "activity_end"
     ]
     assert len(fake.translation_calls) == 1
+
+
+def test_stop_reads_google_eof_while_confirmed_captions_wait_for_translation(
+    google_client, monkeypatch
+):
+    client, fake = google_client
+    monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
+    stopped, closed = threading.Event(), threading.Event()
+
+    class ControlledSession(FakeGoogleSession):
+        async def send_realtime_input(self, **fields):
+            if "activity_end" in fields:
+                stopped.set()
+
+        async def close(self):
+            closed.set()
+            await super().close()
+
+    fake.session = ControlledSession()
+    fake.translation_release = threading.Event()
+    with client.websocket_connect("/ws/audio", headers={"origin": "http://testserver"}) as ws:
+        assert _receive_app_message(ws)["type"] == "ready"
+        ws.send_bytes(bytes(3200))
+        ws.send_json({"type": "stop"})
+        assert stopped.wait(1)
+        ws.portal.call(fake.session.turns.put, [_event(final="první")])
+        assert fake.translation_started.wait(1)
+        ws.portal.call(fake.session.turns.put, [_event(final="další"), _event(final="další")])
+        ws.portal.call(fake.session.turns.put, main.errors.APIError(1000, "Normal closure"))
+        try:
+            assert closed.wait(1)
+        finally:
+            fake.translation_release.set()
+        assert [_receive_app_message(ws) for _ in range(3)] == [
+            {"type": "final", "en": "EN:" + text, "ru": "RU:" + text}
+            for text in ("první", "další", "další")
+        ]
+        assert _receive_app_message(ws)["type"] == "ended"
 
 
 @pytest.mark.parametrize("trigger", ["stop", "session_limit"])
