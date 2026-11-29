@@ -250,7 +250,7 @@ class OpenAIAudioSession:
             elif had_preview:
                 yield "interim", ""
             # The only consumer resumes this iterator after queue admission.
-            # Keep the item rooted if Stop cancels a wait for translation space.
+            # Keep the item rooted so shutdown can recover it if admission fails.
             del self.successors[self.previous_final], self.items[first]
             self.previous_final = first
             self.recent.append(first)

@@ -613,7 +613,7 @@ def test_interim_failure_is_reported_without_retry_and_next_final_survives(monke
     assert len(models.calls) == 2
 
 
-def test_confirmed_successors_wait_for_space_behind_accepted_finals(monkeypatch):
+def test_confirmed_successors_follow_live_and_stop_finals_in_one_bounded_fifo(monkeypatch):
     monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
 
     async def scenario():
@@ -628,15 +628,14 @@ def test_confirmed_successors_wait_for_space_behind_accepted_finals(monkeypatch)
 
         actor = google_audio.TranslationCoordinator(Translator(), emit)
         actor.submit("final", "první")
+        actor.submit_stopping_final("druhá")
         actor.stop_previews()
-        waiting = asyncio.create_task(actor.accept_confirmed_tail("druhá"))
-        await asyncio.sleep(0)
-        assert not waiting.done()
-        worker = asyncio.create_task(actor.run())
-        await asyncio.wait_for(waiting, 1)
+        actor.accept_confirmed_tail(("třetí",))
+        with pytest.raises(google_audio.TranslationBacklogFull):
+            actor.accept_confirmed_tail(("navíc",))
         actor.close()
-        await worker
-        assert delivered == ["první", "druhá"]
+        await actor.run()
+        assert delivered == ["první", "druhá", "třetí"]
 
     asyncio.run(scenario())
 

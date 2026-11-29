@@ -406,8 +406,6 @@ class _LatestTranslationQueue:
         self._finals: deque[_TranslationWork] = deque()
         self._interim: _TranslationWork | None = None
         self._event = asyncio.Event()
-        self.final_space = asyncio.Event()
-        self.final_space.set()
         self.final_limit = MAX_FINAL_BACKLOG
         self._closed = False
         self.revision = 0
@@ -436,10 +434,6 @@ class _LatestTranslationQueue:
         if kind == "final":
             self._interim = None
             self._finals.append(work)
-            if len(self._finals) == self.final_limit:
-                self.final_space.clear()
-            else:
-                self.final_space.set()
             self.segment += 1
         else:
             self._interim = work
@@ -449,7 +443,6 @@ class _LatestTranslationQueue:
     async def get(self) -> _TranslationWork | None:
         while True:
             if self._finals:
-                self.final_space.set()
                 return self._finals.popleft()
             if self._interim is not None:
                 work = self._interim
@@ -638,11 +631,12 @@ class TranslationCoordinator:
         self.clear_interim()
         await self._emit({"type": "interim_reset"})
 
-    async def accept_confirmed_tail(self, text: str) -> None:
-        # Intake has stopped. Retain buffered STT confirmations behind the
-        # existing finals without exceeding the live translation queue bound.
-        await self._queue.final_space.wait()
-        self.submit("final", text)
+    def accept_confirmed_tail(self, texts: tuple[str, ...]) -> None:
+        # Intake has stopped. Transfer the provider's already bounded window
+        # without depending on a worker that may have lost its browser connection.
+        self._queue.final_limit = 3 * MAX_FINAL_BACKLOG
+        for text in texts:
+            self.submit("final", text)
 
     def submit_stopping_final(self, text: str) -> None:
         # Reserve one more window for confirmations while waiting for upstream EOF.

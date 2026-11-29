@@ -953,12 +953,11 @@ async def _finish_audio_session(
         confirmed_tail = tuple(drain_confirmed())
     if confirmed_tail:
         coordinator.clear_interim()
+        coordinator.accept_confirmed_tail(confirmed_tail)
     coordinator.stop_previews()
     if reported_error is None and terminal_error is not None:
         reported_error = await _report_terminal_error(sender, terminal_error)
     await _close_audio_session(audio_session)
-    for text in confirmed_tail:
-        await coordinator.accept_confirmed_tail(text)
     await _drain_translations(coordinator, translation_task)
     if reported_error is not None:
         raise reported_error from None
@@ -1137,7 +1136,7 @@ async def _run_audio_session(
             )
         )
         done, _ = await asyncio.wait(
-            {finish_task, browser_task},
+            {finish_task, browser_task, translation_task},
             return_when=asyncio.FIRST_COMPLETED,
         )
         if browser_task in done:
@@ -1150,13 +1149,17 @@ async def _run_audio_session(
                 # accepted final translations and observe the real browser during drain.
                 browser_task = asyncio.create_task(_watch_browser_disconnect(websocket))
                 done, _ = await asyncio.wait(
-                    {browser_task, finish_task}, return_when=asyncio.FIRST_COMPLETED
+                    {browser_task, finish_task, translation_task}, return_when=asyncio.FIRST_COMPLETED
                 )
                 if browser_task in done:
                     return False
             else:
                 return False
-        finish_task.result()
+        if translation_task in done and not translation_task.cancelled():
+            # Propagate failed browser writes immediately. The shutdown deadline
+            # cancels the worker itself and reports its timeout through finish_task.
+            translation_task.result()
+        await finish_task
         return True
     finally:
         coordinator.close()

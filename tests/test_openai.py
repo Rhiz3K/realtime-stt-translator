@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import struct
+import threading
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -959,3 +960,47 @@ def test_realtime_shutdown_preserves_only_confirmed_finals_in_commit_order(
         assert terminal_messages(ws) == [
             {"type": "final", "en": "EN " + text, "ru": "RU " + text} for text in texts
         ]
+
+
+def test_stalled_caption_write_releases_audio_slot_while_confirmed_tail_is_queued(
+    openai_endpoints, monkeypatch
+):
+    client, speech, responses = openai_endpoints
+    released, write_started = threading.Event(), threading.Event()
+
+    class Slot(threading.BoundedSemaphore):
+        def release(self):
+            super().release()
+            released.set()
+
+    original_send = main.WebSocket.send_json
+
+    async def stalled_final(websocket, payload, **kwargs):
+        if payload["type"] == "final":
+            write_started.set()
+            await asyncio.Event().wait()
+        await original_send(websocket, payload, **kwargs)
+
+    monkeypatch.setattr(main, "_audio_session_slots", Slot(1))
+    monkeypatch.setattr(main, "_BROWSER_SEND_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(main.WebSocket, "send_json", stalled_final)
+    monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
+    with client.websocket_connect("/ws/audio", headers={"origin": "http://testserver"}) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        commit_turns(ws, speech, ["active", "queued", "missing", "confirmed"])
+        ws.portal.call(speech.inbound.put, transcription("active", "completed", transcript="První."))
+        first = ws.portal.call(responses.next_request, "response.create")
+        ws.portal.call(speech.inbound.put, transcription("queued", "completed", transcript="Druhá."))
+        ws.portal.call(speech.inbound.put, transcription("confirmed", "completed", transcript="Poslední."))
+        ws.send_json({"type": "stop"})
+        ws.portal.call(speech.close)
+        assert next_message(ws)["code"] == "openai_unavailable"
+        ws.portal.call(responses.inbound.put, {
+            "type": "response.completed", "stream_id": first["stream_id"], "response": response(),
+        })
+        try:
+            assert write_started.wait(2)
+            assert released.wait(2)
+        finally:
+            ws.close()
+        assert [e["input"] for e in responses.sent if e.get("generate") is not False] == ["První."]

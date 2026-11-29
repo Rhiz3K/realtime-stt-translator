@@ -247,10 +247,12 @@ def test_empty_and_rejected_sessions_are_visible_without_sdk_calls(
     assert fake.translation_calls == []
 
 
-def test_disconnect_logs_cancelled_paid_work_and_not_a_success(google_client, caplog):
+def test_disconnect_logs_cancelled_paid_work_and_not_a_success(google_client, caplog, monkeypatch):
     caplog.set_level(logging.INFO, logger="uvicorn.error")
     client, fake = google_client
     fake.translation_release = threading.Event()
+    slots = ObservedSlots()
+    monkeypatch.setattr(main, "_audio_session_slots", slots)
     with client.websocket_connect(
         "/ws/transcript", headers={"origin": "http://testserver"}
     ) as ws:
@@ -259,6 +261,7 @@ def test_disconnect_logs_cancelled_paid_work_and_not_a_success(google_client, ca
         assert fake.translation_started.wait(2)
         ws.send_json({"type": "stop"})
         ws.close(code=1000, reason="PRIVATE_CLOSE_REASON_CANARY")
+        assert slots.released.wait(2)
     assert fake.translation_cancelled.wait(2)
     data = _diagnostic_records(caplog)
     assert data[-1]["outcome"] == "client_disconnect"
@@ -1900,6 +1903,11 @@ def test_saved_limits_apply_to_new_transcript_sessions_only(google_client, monke
         assert saved.status_code == 303
         existing.send_json({"type": "final", "text": "x" * 25})
         assert _receive_app_message(existing)["type"] == "final"
+        existing.send_json({"type": "stop"})
+        assert _receive_app_message(existing)["type"] == "ended"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(existing)
+        assert closed.value.code == 1000
 
     with client.websocket_connect("/ws/transcript", headers=headers) as new:
         assert _receive_app_message(new)["type"] == "ready"
@@ -1909,6 +1917,9 @@ def test_saved_limits_apply_to_new_transcript_sessions_only(google_client, monke
         assert _receive_app_message(new)["type"] == "final"
         new.send_json({"type": "final", "text": "x" * 25})
         assert _receive_app_message(new)["code"] == "transcript_too_large"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(new)
+        assert closed.value.code == 1009
     assert received_timeouts == [15, 3, 20]
 
 
