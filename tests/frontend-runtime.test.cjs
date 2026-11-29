@@ -454,7 +454,7 @@ test('Web Speech Stop timeout or remaining hypothesis warns and never invents a 
     speech.result([['nedokončené', false]]);
     await socket.message({type: 'interim', en: 'unfinished', ru: 'не закончено'});
     await h.click();
-    if (timeout) [...h.timers.values()][0]();
+    if (timeout) h.advance(3000);
     else speech.end();
     await socket.message({type: 'ended'});
     socket.close();
@@ -464,6 +464,26 @@ test('Web Speech Stop timeout or remaining hypothesis warns and never invents a 
     assert.equal(h.ids.history.children[0].children.at(-1).en.textContent, 'unfinished');
     assert.equal(h.sockets.length, 1);
   }
+});
+
+test('a withdrawal received during a stalled Stop cannot be archived as an unconfirmed preview', async () => {
+  const h = harness({webSpeech: true});
+  const socket = await h.start();
+  const speech = h.recognitions[0];
+  speech.result([['návrh', false]]);
+  await socket.message({type: 'interim', en: 'Draft', ru: 'Черновик'});
+  speech.result([]);
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)), {type: 'interim', text: ''});
+  await h.click();
+  await socket.message({type: 'interim_reset'});
+  h.advance(9999);
+  assert.equal(h.ids['force-finish'].hidden, true);
+  h.advance(1);
+  assert.equal(h.ids['force-finish'].hidden, false);
+  await socket.message({type: 'ended'});
+  assert.equal(h.ids.history.children.length, 1);
+  assert.equal(h.ids.history.children[0].dataset.code, 'transcription_incomplete');
+  assert.equal(h.ids.history.children[0].children.length, 0);
 });
 
 test('service failure drains accepted finals before Google fallback and ignores old callbacks', async () => {
@@ -865,7 +885,7 @@ test('old audio, flush and fallback callbacks cannot affect a restarted session'
   const oldWorklet = h.worklets[0];
   const oldHandler = oldWorklet.port.onmessage;
   await h.click();
-  const oldFallback = [...h.timers.values()][0];
+  const oldFallback = [...h.timers.values()].sort((a, b) => a.at - b.at)[0];
   oldFallback(); // Missing flush acknowledgement still drains accepted input.
   assert.equal(first.sent.at(-1), '{"type":"stop"}');
   first.close();
@@ -892,7 +912,7 @@ test('normal Stop sends the partial PCM tail before exactly one stop message', a
   const socket = await h.start();
   await h.port(new ArrayBuffer(3200));
   await h.click();
-  const fallback = [...h.timers.values()][0];
+  const fallback = [...h.timers.values()].sort((a, b) => a.at - b.at)[0];
   await h.port(new ArrayBuffer(200));
   await h.port({type: 'flushed'});
   fallback();

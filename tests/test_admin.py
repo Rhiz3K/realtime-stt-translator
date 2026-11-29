@@ -459,6 +459,21 @@ def test_invalid_stored_value_is_shown_with_its_revision_and_repaired_by_a_save(
     }
 
 
+def test_repair_can_keep_a_numeric_string_while_correcting_a_related_setting(client, settings_store):
+    settings_store.save({"segment_target_seconds": "6"}, 0)
+    record = json.loads(stored_row(settings_store)[1]) | {"segment_min_seconds": "10"}
+    overwrite_record(settings_store, record)
+    path = "/admin/endpoints/audio"
+    page = Page(client.get(path, auth=CREDENTIALS))
+    assert float(page.form["segment_min_seconds"]) == 10
+    assert set(page.errors) == {"segment_min_seconds", "segment_target_seconds"}
+    response = client.post(
+        path, data=page.form | {"segment_target_seconds": "11"}, auth=CREDENTIALS, headers=ORIGIN
+    )
+    assert response.status_code == 200
+    assert settings_store.load()[0].segment_min_seconds == 10
+
+
 def test_repair_changes_only_the_options_of_its_own_form(client, settings_store):
     settings_store.save({"segment_min_seconds": "1"}, 0)
     record = json.loads(stored_row(settings_store)[1]) | {

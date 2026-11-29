@@ -204,7 +204,7 @@ class SettingsStore:
             return StoredSettings(asdict(DEFAULTS), revision, {}, undecodable=True)
         values, errors = _check(raw)
         return StoredSettings(
-            {key: raw[key] if key in errors else values[key] for key in OPTIONS},
+            {key: values.get(key, raw[key]) for key in OPTIONS},
             revision,
             errors,
         )

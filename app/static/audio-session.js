@@ -156,6 +156,7 @@
     if (phase !== "draining") {
       phase = "draining";
       ui.stopping();
+      if (socket) offerForceFinish(generation, socket);
     }
     updateButton();
   }
@@ -194,7 +195,6 @@
       return;
     }
     activeSocket.send(STOP_MESSAGE);
-    offerForceFinish(run, activeSocket);
   }
 
   function captureInterrupted(run) {
@@ -404,7 +404,7 @@
             reset();
           }
         } else if (message.type === "interim_reset") {
-          if (phase !== "draining") clearInterim();
+          clearInterim();
         } else if (
           (message.type === "interim" || message.type === "final") &&
           typeof message.en === "string" && typeof message.ru === "string"
@@ -430,7 +430,6 @@
             stopSent = true;
             finishFlush(false);
             releaseAudio();
-            offerForceFinish(run, activeSocket);
           }
           showError(message.code);
         } else if (message.type === "ended") {
@@ -451,7 +450,6 @@
         stopSent = true;
         finishFlush(false);
         releaseAudio();
-        offerForceFinish(run, activeSocket);
       });
       activeSocket.addEventListener("close", () => {
         if (!isCurrent(run, activeSocket)) return;
