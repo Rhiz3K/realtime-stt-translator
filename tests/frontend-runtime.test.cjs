@@ -11,7 +11,16 @@ const scripts = ['interim-layout.js', 'translator-ui.js', 'web-speech.js', 'audi
 }));
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function harness({saved = null, storageBlocked = false, fullscreenFails = false, webSpeech = false} = {}) {
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+function harness({
+  saved = null, storageBlocked = false, fullscreenFails = false, webSpeech = false,
+  provider, strictAutoplay = false, onMicrophone, onResume, onClose
+} = {}) {
   class Element {
     constructor() {
       this.dataset = {};
@@ -39,13 +48,15 @@ function harness({saved = null, storageBlocked = false, fullscreenFails = false,
   }
 
   const ids = Object.fromEntries([
-    'toggle', 'status', 'workspace', 'live-heading', 'live-panel', 'live-en', 'live-ru', 'history', 'result-template',
+    'dashboard', 'toggle', 'force-finish', 'status', 'workspace', 'live-heading', 'live-panel', 'live-en', 'live-ru', 'history', 'result-template',
     'history-scroll', 'history-empty', 'history-count', 'live-note', 'font-size',
     'font-down', 'font-up', 'font-value', 'follow-latest', 'fullscreen-toggle',
     'compact-toggle', 'theme-toggle', 'toolbar', 'presentation-notice',
     'stat-audio', 'stat-interim', 'stat-final', 'stat-stt', 'stat-translation',
     'stat-queue', 'stat-hypotheses', 'stat-connect', 'audio-level', 'stt-engine'
   ].map(id => [id, new Element()]));
+  ids.dashboard.dataset.audioProvider = provider;
+  ids['force-finish'].hidden = true;
   ids['result-template'].content = {
     cloneNode() {
       const en = new Element();
@@ -66,6 +77,7 @@ function harness({saved = null, storageBlocked = false, fullscreenFails = false,
   const observers = [];
   let nextTimer = 0;
   let now = 1234;
+  let userActivation = false;
   const recognitions = [];
   class Recognition {
     constructor() {
@@ -96,9 +108,13 @@ function harness({saved = null, storageBlocked = false, fullscreenFails = false,
       this.sent = [];
       sockets.push(this);
     }
-    send(value) { this.sent.push(value); }
+    send(value) {
+      this.sent.push(value);
+      if (this.queueWrites) this.bufferedAmount += typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength;
+    }
     close(code = 1000) {
       this.closeCode = code;
+      if (this.holdClose) { this.readyState = Socket.CLOSING; return; }
       this.readyState = Socket.CLOSED;
       void this.dispatch('close', {code});
     }
@@ -114,12 +130,20 @@ function harness({saved = null, storageBlocked = false, fullscreenFails = false,
   class Context {
     constructor() {
       this.state = 'suspended';
+      this.resumes = 0;
       this.audioWorklet = {addModule: async () => {}};
       this.destination = {};
       contexts.push(this);
     }
-    async resume() { this.state = 'running'; }
-    async close() { this.state = 'closed'; }
+    async resume() {
+      this.resumes++;
+      if (strictAutoplay && !this.activated && !userActivation) throw new Error('user gesture required');
+      this.activated = true;
+      await onResume?.(this);
+      if (this.state !== 'closed') this.setState('running');
+    }
+    setState(state) { this.state = state; this.onstatechange?.(); }
+    async close() { this.setState('closed'); await onClose?.(this); }
     createMediaStreamSource() { return node(); }
     createGain() { return {...node(), gain: {value: 1}}; }
   }
@@ -162,12 +186,17 @@ function harness({saved = null, storageBlocked = false, fullscreenFails = false,
     matchMedia: () => ({matches: false, addEventListener() {}}),
     location: {protocol: 'https:', host: 'translator.test'},
     navigator: {mediaDevices: {getUserMedia: async () => {
-      const track = {stopped: false, stop() { this.stopped = true; }};
+      await onMicrophone?.();
+      const track = {
+        stopped: false, readyState: 'live',
+        stop() { this.readyState = 'ended'; this.stopped = true; },
+        end() { this.readyState = 'ended'; this.onended?.(); }
+      };
       tracks.push(track);
       return {getTracks: () => [track], getAudioTracks: () => [track]};
     }}},
     WebSocket: Socket, AudioContext: Context, AudioWorkletNode: Worklet,
-    ArrayBuffer, DataView, console,
+    ArrayBuffer, DataView, TextEncoder, console,
     innerHeight: 900, visualViewport,
     getComputedStyle: () => ({rowGap: '4px'}),
     requestAnimationFrame(callback) { frames.set(++nextTimer, callback); return nextTimer; },
@@ -175,7 +204,13 @@ function harness({saved = null, storageBlocked = false, fullscreenFails = false,
       constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }
       observe(target) { this.targets.push(target); }
     },
-    setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; },
+    setTimeout(callback, delay) {
+      const id = ++nextTimer;
+      const fire = () => { timers.delete(id); callback(); };
+      fire.at = now + delay;
+      timers.set(id, fire);
+      return id;
+    },
     clearTimeout(id) { timers.delete(id); },
     addEventListener(type, listener) { windowEvents.addEventListener(type, listener); }
   };
@@ -190,10 +225,22 @@ function harness({saved = null, storageBlocked = false, fullscreenFails = false,
       const pending = [...frames.values()]; frames.clear();
       for (const callback of pending) callback();
     },
-    advance(ms) { now += ms; },
+    advance(ms) {
+      const until = now + ms;
+      while (timers.size) {
+        const next = [...timers.values()].sort((a, b) => a.at - b.at)[0];
+        if (next.at > until) break;
+        now = next.at;
+        next();
+      }
+      now = until;
+    },
     async click() {
       assert.equal(ids.toggle.disabled, false);
-      await ids.toggle.dispatch('click');
+      userActivation = true;
+      const click = ids.toggle.dispatch('click');
+      userActivation = false;
+      await click;
     },
     async start() {
       await this.click();
@@ -357,6 +404,24 @@ test('resultIndex avoids replaying finals but preserves repeated words in distin
   assert.equal(h.ids['live-en'].textContent, '');
 });
 
+test('a final consumes its draft, re-emits an identical new suffix and preserves a genuine withdrawal', async () => {
+  const h = harness({webSpeech: true});
+  const socket = await h.start();
+  const speech = h.recognitions[0];
+  speech.result([['vlak', false]]);
+  speech.result([['vlak', true]]);
+  speech.result([['vlak', true], ['ano', false]], 1);
+  const next = [['vlak', true], ['první', true], ['ano', false]];
+  speech.result(next, 1);
+  speech.result(next); // Repeated result event.
+  speech.result(next.slice(0, 2), 2);
+  assert.deepEqual(socket.sent.map(JSON.parse), [
+    {type: 'interim', text: 'vlak'}, {type: 'final', text: 'vlak'},
+    {type: 'interim', text: 'ano'}, {type: 'final', text: 'první'},
+    {type: 'interim', text: 'ano'}, {type: 'interim', text: ''}
+  ]);
+});
+
 test('Web Speech Stop accepts late final before sending Stop, without fake completion', async () => {
   const h = harness({webSpeech: true});
   const socket = await h.start();
@@ -457,6 +522,93 @@ test('Stop can cancel startup before ready without resurrecting capture', async 
   assert.equal(h.ids.toggle.dataset.active, 'false');
 });
 
+test('cancel a stalled microphone request or resume and start again while the old context is closing', async () => {
+  for (const stage of ['onMicrophone', 'onResume']) {
+    const gate = deferred(), closed = deferred();
+    let first = true;
+    const h = harness({
+      webSpeech: true, onClose: () => closed.promise,
+      [stage]: () => {
+        if (first) { first = false; return gate.promise; }
+      }
+    });
+    await h.click();
+    assert.equal(h.ids.toggle.textContent, 'Zrušit spuštění');
+    assert.equal(h.sockets.length, 0);
+    await h.click();
+    assert.ok(h.tracks.every(track => track.stopped));
+    const active = await h.start();
+    const currentTrack = h.recognitions[0].track;
+    gate.resolve();
+    closed.resolve();
+    await settle();
+    assert.deepEqual(h.tracks.filter(track => !track.stopped), [currentTrack]);
+    assert.deepEqual(h.sockets, [active]);
+    assert.equal(h.worklets.length, 1);
+    assert.equal(h.ids.status.textContent, 'Poslouchám…');
+  }
+});
+
+test('cancelling a resume stalled inside the server ready handler cannot reconnect the old graph', async () => {
+  const gate = deferred();
+  const h = harness({webSpeech: true, onResume: context => context.resumes === 2 && gate.promise});
+  await h.click();
+  const old = h.sockets[0];
+  h.contexts[0].setState('suspended');
+  old.readyState = 1;
+  await old.dispatch('open');
+  const opening = old.message({type: 'ready'});
+  assert.equal(h.contexts[0].resumes, 2);
+  await h.click();
+  await h.start();
+  gate.resolve();
+  await opening;
+  assert.equal(h.recognitions.length, 1);
+  assert.equal(h.recognitions[0].track, h.tracks[1]);
+  assert.equal(h.worklets[0].port.closed, true);
+  assert.equal(old.sent.length, 0);
+});
+
+test('automatic fallback reuses its activated context, or waits for an explicit backup click if suspended', async () => {
+  for (const suspended of [false, true]) {
+    const h = harness({webSpeech: true, strictAutoplay: true, provider: 'OpenAI'});
+    const primary = await h.start();
+    const context = h.contexts[0];
+    const staleState = context.onstatechange;
+    h.recognitions[0].error('network');
+    assert.equal(context.state, 'running');
+    assert.equal(h.tracks[0].stopped, true);
+    assert.equal(h.worklets[0].port.closed, true);
+    assert.match(h.ids.status.textContent, /OpenAI/);
+    if (suspended) context.setState('suspended');
+    primary.holdClose = true;
+    await primary.message({type: 'ended'});
+    assert.equal(primary.readyState, 2); // No WebSocket close event.
+    if (suspended) {
+      h.advance(60000);
+      assert.equal(h.contexts.length, 1);
+      assert.equal(h.tracks.length, 1);
+      assert.equal(h.sockets.length, 1);
+      assert.equal(h.ids.toggle.textContent, 'Spustit zálohu OpenAI');
+      await h.click();
+    }
+    const backup = h.sockets[1];
+    assert.match(backup.url, /\/ws\/audio$/);
+    await backup.open();
+    assert.equal(h.ids['stt-engine'].textContent, 'OpenAI záloha');
+    assert.equal(h.contexts.length, suspended ? 2 : 1);
+    assert.equal(h.contexts.at(-1).resumes, 1);
+    context.state = 'interrupted';
+    staleState();
+    assert.equal(h.ids.status.textContent, 'Poslouchám…');
+    assert.equal(h.tracks.filter(track => !track.stopped).length, 1);
+    assert.deepEqual(backup.sent, []);
+    await h.port(new ArrayBuffer(3200));
+    assert.equal(backup.sent[0].byteLength, 3200);
+    assert.equal(h.recognitions.length, 1);
+  }
+});
+
 test('Stop during fallback drain prevents automatic restart', async () => {
   const h = harness({webSpeech: true});
   const socket = await h.start();
@@ -469,17 +621,68 @@ test('Stop during fallback drain prevents automatic restart', async () => {
   assert.equal(h.ids.toggle.disabled, false);
 });
 
-test('permission denial never activates a different STT service', async () => {
-  for (const error of ['not-allowed', 'service-not-allowed']) {
+test('interrupting backup startup releases its new track and a late ready cannot bypass the retry click', async () => {
+  const h = harness({webSpeech: true, strictAutoplay: true});
+  const primary = await h.start();
+  h.recognitions[0].error('network');
+  await primary.message({type: 'ended'});
+  const pendingBackup = h.sockets[1];
+  h.contexts[0].setState('interrupted');
+  assert.equal(h.ids.toggle.textContent, 'Spustit zálohu Google');
+  assert.ok(h.tracks.every(track => track.stopped));
+  await pendingBackup.message({type: 'ready'});
+  h.advance(30000);
+  assert.equal(h.worklets.length, 1);
+  assert.equal(h.sockets.length, 2);
+  const retried = await h.start();
+  assert.match(retried.url, /\/ws\/audio$/);
+  assert.equal(h.tracks.filter(track => !track.stopped).length, 1);
+  assert.equal(h.recognitions.length, 1);
+});
+
+test('browser abort and permission denial release the microphone and drain accepted finals without fallback', async () => {
+  for (const error of ['aborted', 'not-allowed', 'service-not-allowed']) {
     const h = harness({webSpeech: true});
     const socket = await h.start();
-    h.recognitions[0].error(error);
+    const speech = h.recognitions[0];
+    const oldEnd = speech.onend;
+    speech.result([['Přijato.', true]]);
+    speech.error(error);
+    oldEnd();
+    h.advance(30000);
+    assert.deepEqual(socket.sent.map(JSON.parse), [{type: 'final', text: 'Přijato.'}, {type: 'stop'}]);
+    assert.equal(h.tracks[0].stopped, true);
+    await socket.message({type: 'final', en: 'Accepted.', ru: 'Принято.'});
     await socket.message({type: 'ended'});
     socket.close();
     await settle();
     assert.equal(h.sockets.length, 1);
-    assert.match(h.ids.status.textContent, /nebyl povolen/);
-    assert.equal(h.tracks[0].stopped, true);
+    assert.equal(h.tracks.length, 1);
+    assert.equal(h.recognitions.length, 1);
+    assert.equal(h.ids.history.children[0].en.textContent, 'Accepted.');
+    assert.equal(h.ids.history.children[0].ru.textContent, 'Принято.');
+    assert.equal(h.ids.history.children[1].dataset.code, 'transcription_incomplete');
+    if (error !== 'aborted') assert.match(h.ids.status.textContent, /nebyl povolen/);
+  }
+});
+
+test('an ended recognition track prevents fallback or restart even before its ended listener runs', async () => {
+  for (const signal of ['end', 'audio-capture', 'pending restart']) {
+    const h = harness({webSpeech: true});
+    const socket = await h.start();
+    const speech = h.recognitions[0];
+    speech.result([['jednou', true]]);
+    if (signal === 'pending restart') speech.end();
+    h.tracks[0].readyState = 'ended';
+    if (signal === 'end') speech.end();
+    if (signal === 'audio-capture') speech.error('audio-capture');
+    h.advance(250);
+    assert.deepEqual(socket.sent.map(JSON.parse), [{type: 'final', text: 'jednou'}, {type: 'stop'}]);
+    await socket.message({type: 'ended'});
+    assert.equal(h.sockets.length, 1);
+    assert.equal(h.recognitions.length, 1);
+    assert.equal(h.tracks.length, 1);
+    assert.match(h.ids.history.children[0].textContent, /mikrofonu byl přerušen/);
   }
 });
 
@@ -524,6 +727,138 @@ test('watchdog ignores silence but falls back on sustained audio without results
   assert.match(h.ids.toggle.textContent, /Zrušit přepnutí/);
 });
 
+test('device, processor and running-context interruptions stop intake and still deliver accepted finals', async () => {
+  for (const webSpeech of [false, true]) {
+    for (const source of ['device', 'processor', 'suspended', 'interrupted']) {
+      const h = harness({webSpeech});
+      const socket = await h.start();
+      const [track] = h.tracks, [worklet] = h.worklets, [context] = h.contexts;
+      const oldTrackEnd = track.onended, oldProcessorError = worklet.onprocessorerror;
+      const oldFrame = worklet.port.onmessage;
+      if (webSpeech) h.recognitions[0].result([['přijato', true]]);
+      await h.port(new ArrayBuffer(3200));
+      if (source === 'device') track.end();
+      else if (source === 'processor') oldProcessorError();
+      else context.setState(source);
+      const sent = webSpeech ? socket.sent.map(JSON.parse) : socket.sent.map(x => x.byteLength || JSON.parse(x));
+      assert.deepEqual(sent, [webSpeech ? {type: 'final', text: 'přijato'} : 3200, {type: 'stop'}]);
+      assert.equal(track.stopped, true);
+      assert.equal(worklet.port.closed, true);
+      assert.match(h.ids.history.children[0].textContent, /mikrofonu byl přerušen/);
+      oldFrame({data: new ArrayBuffer(3200)});
+      oldProcessorError();
+      oldTrackEnd();
+      assert.equal(socket.sent.length, 2);
+      await socket.message({type: 'final', en: 'Accepted', ru: 'Принято'});
+      await socket.message({type: 'ended'});
+      assert.equal(h.ids.history.children.length, 2);
+      assert.equal(h.ids.history.children[0].ru.textContent, 'Принято');
+      assert.equal(h.sockets.length, 1);
+      const next = await h.start();
+      oldProcessorError();
+      oldTrackEnd();
+      oldFrame({data: {type: 'flushed'}});
+      assert.deepEqual(next.sent, []);
+      assert.equal(h.tracks[1].stopped, false);
+    }
+  }
+});
+
+test('missing worklet flush stays visibly unconfirmed after ended, including before the first full frame', async () => {
+  const h = harness();
+  const socket = await h.start();
+  const oldTrackEnd = h.tracks[0].onended;
+  const oldFrame = h.worklets[0].port.onmessage;
+  await h.click();
+  oldTrackEnd(); // Deliberately stopped track during the normal flush.
+  h.advance(249);
+  assert.deepEqual(socket.sent, []);
+  assert.equal(h.ids.history.children.length, 0);
+  h.advance(1);
+  oldFrame({data: new ArrayBuffer(240)});
+  oldFrame({data: {type: 'flushed'}});
+  await socket.message({type: 'ended'});
+  assert.deepEqual(socket.sent.map(JSON.parse), [{type: 'stop'}]);
+  assert.equal(h.ids.history.children.length, 1);
+  assert.equal(h.ids.history.children[0].dataset.code, 'transcription_incomplete');
+  assert.match(h.ids.history.children[0].textContent, /zvukového rámce/);
+  assert.equal(h.ids.status.dataset.state, 'warning');
+});
+
+test('a server ending or closing before the pending local flush cannot confirm the tail', async () => {
+  for (const completion of ['ended', 'closed']) {
+    const h = harness();
+    const socket = await h.start();
+    await h.click();
+    if (completion === 'ended') await socket.message({type: 'ended'});
+    else { socket.close(); await settle(); }
+    h.advance(250);
+    assert.equal(h.ids.history.children.length, 1);
+    assert.match(h.ids.history.children[0].textContent, /zvukového rámce/);
+    assert.equal(h.ids.toggle.disabled, false);
+  }
+});
+
+test('slow final drains continue past the force-finish delay until the server confirms completion', async () => {
+  const h = harness({webSpeech: true});
+  const socket = await h.start();
+  h.recognitions[0].result([['první', true], ['druhý', true]]);
+  await h.click();
+  h.recognitions[0].end();
+  h.advance(9999);
+  assert.equal(h.ids['force-finish'].hidden, true);
+  h.advance(1);
+  assert.equal(h.ids['force-finish'].hidden, false);
+  await socket.message({type: 'final', en: 'First', ru: 'Первый'});
+  h.advance(10 * 60 * 1000);
+  assert.equal(socket.readyState, 1);
+  await socket.message({type: 'final', en: 'Second', ru: 'Второй'});
+  socket.holdClose = true;
+  await socket.message({type: 'ended'});
+  assert.equal(h.ids['force-finish'].hidden, true);
+  assert.equal(h.ids.toggle.disabled, false);
+  assert.deepEqual(h.ids.history.children.map(row => row.en.textContent), ['Second', 'First']);
+  assert.equal(h.ids.status.textContent, 'Zastaveno');
+});
+
+test('force-finishing a half-open Stop, fallback or upstream error releases ownership and ignores late events', async () => {
+  for (const reason of ['stop', 'fallback', 'upstream']) {
+    const h = harness({webSpeech: reason === 'fallback'});
+    const socket = await h.start();
+    await socket.message({type: 'interim', en: 'Draft', ru: 'Черновик'});
+    if (reason === 'stop') {
+      await h.click();
+      await h.port({type: 'flushed'});
+    } else if (reason === 'fallback') {
+      h.recognitions[0].error('network');
+    } else {
+      await socket.message({type: 'error', code: 'google_timeout'});
+    }
+    assert.equal(h.tracks[0].stopped, true);
+    const staleTimer = [...h.timers.values()][0];
+    h.advance(10000);
+    assert.equal(h.ids['force-finish'].hidden, false);
+    socket.holdClose = true;
+    await h.ids['force-finish'].dispatch('click');
+    assert.equal(h.ids['force-finish'].hidden, true);
+    assert.equal(socket.readyState, 2);
+    assert.equal(h.contexts[0].state, 'closed');
+    assert.equal(h.ids.history.children[0].dataset.code, 'transcription_incomplete');
+    assert.equal(h.ids.history.children[0].children.at(-1).ru.textContent, 'Черновик');
+    await socket.message({type: 'ended'});
+    assert.equal(h.sockets.length, 1);
+    const next = await h.start();
+    staleTimer();
+    await socket.message({type: 'final', en: 'stale', ru: 'устарело'});
+    socket.holdClose = false;
+    socket.close();
+    assert.equal(h.ids['force-finish'].hidden, true);
+    assert.equal(h.ids['stat-final'].textContent, '0');
+    assert.equal(h.tracks[1].stopped, false);
+    assert.deepEqual(next.sent, []);
+  }
+});
+
 test('old audio, flush and fallback callbacks cannot affect a restarted session', async () => {
   const h = harness();
   const first = await h.start();
@@ -531,7 +866,7 @@ test('old audio, flush and fallback callbacks cannot affect a restarted session'
   const oldHandler = oldWorklet.port.onmessage;
   await h.click();
   const oldFallback = [...h.timers.values()][0];
-  oldFallback(); // missing flush acknowledgement -> normal fallback Stop
+  oldFallback(); // Missing flush acknowledgement still drains accepted input.
   assert.equal(first.sent.at(-1), '{"type":"stop"}');
   first.close();
   await settle();
@@ -563,6 +898,7 @@ test('normal Stop sends the partial PCM tail before exactly one stop message', a
   fallback();
   assert.deepEqual(socket.sent.map(x => typeof x === 'string' ? x : x.byteLength),
     [3200, 200, '{"type":"stop"}']);
+  assert.equal(h.ids.history.children.length, 0);
 });
 
 test('failed final leaves a permanent gap despite later successful translations', async () => {
@@ -607,8 +943,68 @@ test('network backlog aborts capture visibly without silently skipping an audio 
   assert.equal(h.contexts[0].state, 'closed');
   assert.equal(h.worklets[0].port.closed, true);
   assert.equal(h.ids.history.children[0].dataset.code, 'audio_backpressure');
-  assert.match(h.ids.status.textContent, /Síť/);
+  assert.match(h.ids.status.textContent, /Přenos zvuku se zpozdil/);
   assert.equal(h.ids.toggle.disabled, false);
+});
+
+test('queued UTF-8 and JSON-escaped 12k-code-point transcripts leave room for a final and Stop', async () => {
+  for (const codePoint of ['😀', String.fromCodePoint(1)]) {
+    const h = harness({webSpeech: true});
+    const socket = await h.start();
+    socket.queueWrites = true;
+    const text = codePoint.repeat(12000);
+    const speech = h.recognitions[0];
+    speech.result([[text, false]]);
+    await h.click();
+    speech.result([[text, true]]);
+    assert.ok(socket.bufferedAmount > 48000);
+    speech.end();
+    assert.deepEqual(socket.sent.map(JSON.parse), [{type: 'interim', text}, {type: 'final', text}, {type: 'stop'}]);
+    await socket.message({type: 'final', en: 'Saved', ru: 'Сохранено'});
+    await socket.message({type: 'ended'});
+    assert.equal(h.ids.history.children.length, 1);
+    assert.equal(h.ids.status.textContent, 'Zastaveno');
+  }
+});
+
+test('text congestion counts serialized UTF-8 and reserves Stop while earlier accepted finals drain', async () => {
+  const h = harness({webSpeech: true});
+  const socket = await h.start();
+  socket.queueWrites = true;
+  const speech = h.recognitions[0];
+  speech.result([['první', true]]);
+  const text = 'ž'.repeat(12000);
+  const nextBytes = Buffer.byteLength(JSON.stringify({type: 'final', text}));
+  const stopBytes = Buffer.byteLength('{"type":"stop"}');
+  socket.bufferedAmount = 160 * 1024 - nextBytes - stopBytes + 1;
+  speech.result([['první', true], [text, true]], 1);
+  assert.deepEqual(socket.sent.map(JSON.parse), [{type: 'final', text: 'první'}, {type: 'stop'}]);
+  assert.ok(socket.bufferedAmount <= 160 * 1024);
+  assert.equal(h.tracks[0].stopped, true);
+  assert.match(h.ids.history.children[0].textContent, /odesílat přepisy/);
+  await socket.message({type: 'final', en: 'First', ru: 'Первый'});
+  await socket.message({type: 'ended'});
+  assert.equal(h.ids.history.children.length, 2);
+  assert.equal(h.ids.history.children[0].en.textContent, 'First');
+});
+
+test('backup connection and upstream error labels name the configured provider, defaulting to Google', async () => {
+  for (const provider of [undefined, 'OpenAI']) {
+    const name = provider || 'Google';
+    for (const [suffix, detail] of [['rate_limited', /vytížená/], ['timeout', /včas/], ['unavailable', /nedostupná/]]) {
+      const h = harness({provider});
+      await h.click();
+      const socket = h.sockets[0];
+      await socket.dispatch('open');
+      assert.match(h.ids.status.textContent, new RegExp(name));
+      assert.equal(h.ids['stt-engine'].textContent, `${name} záloha`);
+      await socket.message({type: 'error', code: `${name.toLowerCase()}_${suffix}`});
+      assert.match(h.ids.status.textContent, new RegExp(name));
+      assert.match(h.ids.status.textContent, detail);
+      assert.equal(h.tracks[0].stopped, true);
+      assert.equal(h.sockets.length, 1);
+    }
+  }
 });
 
 test('interim failure is visible without stopping audio or deleting the last paired preview', async () => {

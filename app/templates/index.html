@@ -12,7 +12,7 @@
 {% endblock %}
 
 {% block body %}
-<main id="dashboard" class="dashboard">
+<main id="dashboard" class="dashboard" data-audio-provider="{{ audio_provider }}">
   {% include 'components/toolbar.html' %}
   <div id="workspace" class="workspace">
     <div class="workspace__heading">

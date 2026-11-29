@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  // Only Czech recognition. Translation, credentials and paid Google STT stay
+  // Only Czech recognition. Translation, credentials and paid backup STT stay
   // on the server. This controller never promotes a hypothesis to a final.
   window.createSpeechCapture = ({audioTrack, onTranscript, onFirstStt, onFailure, onStopped}) => {
     const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -40,11 +40,17 @@
       dispose();
       onStopped(confirmed);
     }
+    function failStart(error) {
+      if (audioTrack.readyState === "ended") fail("track-ended");
+      else if (["NotAllowedError", "SecurityError"].includes(error?.name)) fail("not-allowed");
+      else fail(error?.name === "AbortError" ? "aborted" : "unavailable");
+    }
     function start() {
-      if (disposed || stopping) return;
+      if (disposed || stopping || recognition) return;
+      if (audioTrack.readyState === "ended") { fail("track-ended"); return; }
       let current;
       try { current = new Recognition(); }
-      catch (_) { fail("unavailable"); return; }
+      catch (error) { failStart(error); return; }
       recognition = current;
       current.lang = "cs-CZ";
       current.continuous = true;
@@ -69,7 +75,12 @@
           if (result.isFinal && !finalIndices.has(i)) {
             finalIndices.add(i);
             const text = result[0].transcript.trim();
-            if (text) onTranscript("final", text);
+            if (text) {
+              // A final consumes the previous draft on the server. Even an
+              // identical nonempty suffix now belongs to the next utterance.
+              draft = "";
+              onTranscript("final", text);
+            }
           }
         }
         // The entire non-final suffix is replaceable, including removals.
@@ -86,12 +97,14 @@
         if (stopping) { finish(false); return; }
         // Silence is not a service outage. Permission denial must never be
         // worked around by opening a different microphone/STT path.
-        if (event.error !== "no-speech") fail(event.error);
+        if (audioTrack.readyState === "ended") fail("track-ended");
+        else if (event.error !== "no-speech") fail(event.error);
       };
       current.onend = () => {
         if (disposed || recognition !== current) return;
         recognition = null;
-        if (stopping) { finish(!draft); return; }
+        if (stopping) { finish(!draft && audioTrack.readyState !== "ended"); return; }
+        if (audioTrack.readyState === "ended") { fail("track-ended"); return; }
         if (draft) { fail("unfinished"); return; }
         if (performance.now() - startedAt < 1000) shortRestarts += 1;
         else shortRestarts = 0;
@@ -102,7 +115,7 @@
       // to open a second capture device. Older implementations ignore the
       // optional argument and use their default microphone.
       try { current.start(audioTrack); }
-      catch (error) { fail(error.name === "NotAllowedError" ? "not-allowed" : "unavailable"); }
+      catch (error) { failStart(error); }
     }
     return {
       start,

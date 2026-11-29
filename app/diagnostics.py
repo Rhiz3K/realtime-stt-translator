@@ -20,7 +20,7 @@ from secrets import token_hex
 
 logger = logging.getLogger("uvicorn.error")
 _STRINGS = {
-    "stt": {"web_speech", "google_audio"},
+    "stt": {"web_speech", "google_audio", "openai_audio"},
     "kind": {"interim", "final"},
     "outcome": {
         "handler_returned",
@@ -42,6 +42,8 @@ _STRINGS = {
     },
     "error_code": {
         "invalid_audio",
+        "audio_idle",
+        "audio_backpressure",
         "audio_too_large",
         "audio_rate_exceeded",
         "invalid_message",
@@ -54,7 +56,11 @@ _STRINGS = {
         "google_rate_limited",
         "google_unavailable",
         "google_timeout",
+        "openai_unavailable",
+        "openai_rate_limited",
+        "openai_timeout",
         "session_failed",
+        "settings_unavailable",
         "translation_failed",
         "interim_translation_failed",
         "missing_json",
@@ -63,7 +69,7 @@ _STRINGS = {
         "empty_language",
         "invalid_response",
     },
-    "model": {"gemini-3.1-flash-lite", "gemini-3.5-flash-lite"},
+    "model": {"gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gpt-6-luna"},
     "finish_reason": {
         "STOP",
         "MAX_TOKENS",
@@ -109,6 +115,9 @@ _NUMBERS = _COUNTERS | {
     "first_transcript_ms_since_session",
     "pending_finals",
     "timeout_ms",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
 }
 _EVENTS = {
     "session_open",
@@ -126,7 +135,9 @@ _EVENTS = {
     "translation_attempt_failed",
     "translation_retry",
     "upstream_error",
+    "upstream_close_failed",
     "session_exception",
+    "provider_usage",
 }
 _current: ContextVar[SessionDiagnostics | None] = ContextVar(
     "diagnostics", default=None

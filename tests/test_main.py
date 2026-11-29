@@ -757,7 +757,7 @@ def test_ws_forwards_pcm_and_emits_atomic_interim_and_final(google_client):
     connect = fake.connect_calls[0]
     assert connect["model"] == "gemini-3.5-transcribe-live"
     assert connect["config"].input_audio_transcription.language_codes == ["cs-CZ"]
-    assert connect["config"].input_audio_transcription.mode.value == "SMART"
+    assert connect["config"].input_audio_transcription.mode.value == "VERBATIM"
     assert fake.session.sent[1]["audio"].data == pcm
     assert fake.session.sent[1]["audio"].mime_type == "audio/pcm;rate=16000"
     assert set(fake.session.sent[0]) == {"activity_start"}
@@ -779,7 +779,7 @@ def test_manual_boundaries_preserve_pcm_order_and_bound_marker_send(
     monkeypatch, endpoint_hangs
 ):
     settings = EndpointSettings(segment_min_seconds=0.1, segment_target_seconds=0.2, segment_max_seconds=0.2)
-    monkeypatch.setattr(main, "_GOOGLE_SEND_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(main, "_AUDIO_SEND_TIMEOUT_SECONDS", 0.01)
     frames = [b"\x40\x1f" * 1600 for _ in range(4)]
 
     async def scenario():
@@ -795,7 +795,11 @@ def test_manual_boundaries_preserve_pcm_order_and_bound_marker_send(
 
         class Browser:
             async def receive(self):
-                return next(messages)
+                message = next(messages)
+                if message["type"] == "websocket.disconnect":
+                    # A graceful Stop keeps the socket open until queued PCM has drained.
+                    await stop.wait()
+                return message
 
         class Google:
             def __init__(self):
@@ -1020,16 +1024,91 @@ def test_google_live_setup_timeout_reports_error_and_releases_slot(monkeypatch):
     slots.release()
 
 
-def test_google_live_context_exit_is_bounded(monkeypatch):
+def test_google_live_context_exit_is_bounded_and_preserves_outcome(monkeypatch):
     fake = FakeGoogleClient(exit_hangs=True)
-    monkeypatch.setattr(main, "_GOOGLE_CLOSE_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(main, "_CONNECTION_CLOSE_TIMEOUT_SECONDS", 0.01)
 
     async def scenario():
-        with pytest.raises(asyncio.TimeoutError):
+        async with asyncio.timeout(0.25):
             async with main._connect_google_live(fake.aio):
                 pass
+            with pytest.raises(ValueError, match="original"):
+                async with main._connect_google_live(fake.aio):
+                    raise ValueError("original")
 
     asyncio.run(scenario())
+
+
+def test_late_audio_send_error_does_not_interrupt_an_accepted_final(google_client):
+    client, fake = google_client
+
+    class Closing(FakeGoogleSession):
+        def __init__(self):
+            super().__init__()
+            self.closing = asyncio.Event()
+
+        async def send_realtime_input(self, **fields):
+            if "audio" in fields:
+                await self.turns.put([_event(final="potvrzeno")])
+                await self.turns.put(RuntimeError("upstream disconnected"))
+                await self.closing.wait()
+                raise TimeoutError()
+
+        async def close(self):
+            self.closing.set()
+
+    fake.session = Closing()
+    fake.translation_release = threading.Event()
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws)["type"] == "ready"
+        ws.send_bytes(bytes(3200))
+        assert _receive_app_message(ws)["code"] == "session_failed"
+        assert fake.translation_started.wait(1)
+        fake.translation_release.set()
+        assert _receive_app_message(ws) == {
+            "type": "final",
+            "en": "EN:potvrzeno",
+            "ru": "RU:potvrzeno",
+        }
+        with pytest.raises(WebSocketDisconnect) as close:
+            _receive_app_message(ws)
+        assert close.value.code == 1011
+
+
+def test_provider_advance_notice_runs_the_controlled_stop(google_client):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws)["type"] == "ready"
+        ws.portal.call(
+            fake.session.turns.put,
+            [SimpleNamespace(go_away=SimpleNamespace(time_left="30s"))],
+        )
+        assert _receive_app_message(ws)["code"] == "session_limit"
+        assert _receive_app_message(ws)["type"] == "ended"
+
+
+def test_settings_readiness_matches_both_session_entrypoints(
+    google_client, monkeypatch, tmp_path
+):
+    client, fake = google_client
+    path = tmp_path / "damaged.sqlite3"
+    path.write_bytes(b"invalid database file")
+    monkeypatch.setattr(main.app.state, "endpoint_settings", main.SettingsStore(path))
+    assert client.get("/health/ready").status_code == 503
+    assert client.get("/health/live").status_code == 200
+    for endpoint in ("transcript", "audio"):
+        with client.websocket_connect(
+            "/ws/" + endpoint, headers={"origin": "http://testserver"}
+        ) as ws:
+            assert _receive_app_message(ws)["code"] == "settings_unavailable"
+            with pytest.raises(WebSocketDisconnect) as close:
+                _receive_app_message(ws)
+            assert close.value.code == 1013
+    assert not fake.connect_calls and not fake.translation_calls
 
 
 def test_terminal_error_precedes_drain_without_dropping_accepted_final(monkeypatch):
@@ -1113,6 +1192,73 @@ def test_ws_rejects_new_session_when_fixed_global_cap_is_full(
     assert not fake.connect_calls
 
 
+def test_audio_recovery_burst_is_paced_in_order_before_stop():
+    async def scenario():
+        stop = asyncio.Event()
+        frames = [bytes([n, 0]) * 1600 for n in range(25)]
+        pending = deque(
+            {"type": "websocket.receive", "bytes": frame} for frame in frames
+        )
+        pending.append({"type": "websocket.receive", "text": '{"type":"stop"}'})
+        sent = []
+
+        class Browser:
+            async def receive(self):
+                if pending:
+                    return pending.popleft()
+                await stop.wait()
+                return {"type": "websocket.disconnect"}
+
+        class Provider:
+            async def send_audio(self, data):
+                sent.append(data)
+
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        await asyncio.wait_for(
+            main._receive_browser_audio(Browser(), Provider(), stop, asyncio.Lock()), 3
+        )
+        assert (
+            loop.time() - start >= 0.48
+        )  # Two seconds may burst, the remaining 0.5 s is paced.
+        assert sent == frames
+        assert stop.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_slow_upstream_caps_audio_waiting_to_be_forwarded():
+    async def scenario():
+        provider_started = asyncio.Event()
+        frame = bytes(3200)
+        received = 0
+
+        class Browser:
+            async def receive(self):
+                nonlocal received
+                if received:
+                    await provider_started.wait()
+                received += 1
+                return {"type": "websocket.receive", "bytes": frame}
+
+        class Provider:
+            async def send_audio(self, data):
+                provider_started.set()
+                await asyncio.Future()
+
+        with pytest.raises(main._ClientProtocolError) as error:
+            await asyncio.wait_for(
+                main._receive_browser_audio(
+                    Browser(), Provider(), asyncio.Event(), asyncio.Lock()
+                ),
+                1,
+            )
+        assert error.value.error_code == "audio_backpressure"
+        assert received == 34  # One in flight, 32 queued and one rejected.
+
+    asyncio.run(scenario())
+
+
 def test_receive_loop_reopens_sdk_iterator_for_multiple_turns():
     class Session:
         def __init__(self):
@@ -1156,6 +1302,65 @@ def test_browser_disconnect_closes_google_and_workers(google_client):
         assert _receive_app_message(websocket) == {"type": "ready"}
         websocket.close()
         assert fake.closed_event.wait(timeout=1.0)
+
+
+def test_google_caption_mode_emits_each_turn_once(google_client):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws)["type"] == "ready"
+        mode = fake.connect_calls[0]["config"].input_audio_transcription.mode.value
+        for final in ("První.", "Druhá." if mode == "VERBATIM" else "První. Druhá."):
+            ws.portal.call(
+                fake.session.turns.put, [_event(final=final, turn_complete=True)]
+            )
+            assert _receive_app_message(ws)["type"] == "final"
+        assert [call["contents"] for call in fake.translation_calls] == [
+            "První.",
+            "Druhá.",
+        ]
+
+
+def test_stalled_browser_write_and_idle_audio_are_bounded(google_client, monkeypatch):
+    class HangingBrowser:
+        async def send_json(self, payload):
+            await asyncio.Future()
+
+    monkeypatch.setattr(main, "_BROWSER_SEND_TIMEOUT_SECONDS", 0.015)
+    with pytest.raises(WebSocketDisconnect):
+        asyncio.run(main._JsonSender(HangingBrowser()).send({"type": "ready"}))
+    client, fake = google_client
+    monkeypatch.setattr(main, "_AUDIO_IDLE_SECONDS", 0.025)
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws)["type"] == "ready"
+        assert _receive_app_message(ws)["code"] == "audio_idle"
+        with pytest.raises(WebSocketDisconnect):
+            _receive_app_message(ws)
+    assert fake.client_closed
+
+
+def test_text_to_audio_handoff_frees_the_only_slot_before_notifying_client(
+    google_client, monkeypatch
+):
+    client, fake = google_client
+    monkeypatch.setattr(main, "_audio_session_slots", threading.BoundedSemaphore(1))
+    close_client = fake.aio.aclose
+
+    async def delayed_close():
+        await asyncio.sleep(0.03)
+        await close_client()
+
+    monkeypatch.setattr(fake.aio, "aclose", delayed_close)
+    headers = {"origin": "http://testserver"}
+    with client.websocket_connect("/ws/transcript", headers=headers) as text_ws:
+        assert _receive_app_message(text_ws)["type"] == "ready"
+        text_ws.send_json({"type": "stop"})
+        assert _receive_app_message(text_ws)["type"] == "ended"
+        with client.websocket_connect("/ws/audio", headers=headers) as audio_ws:
+            assert _receive_app_message(audio_ws)["type"] == "ready"
     assert fake.session.closed
     assert fake.client_closed
 
@@ -1333,7 +1538,7 @@ def test_blocked_stream_end_releases_handler_and_paid_slot(
     fake.session.send_realtime_input = blocked_end
     slots = ObservedSlots()
     monkeypatch.setattr(main, "_audio_session_slots", slots)
-    monkeypatch.setattr(main, "_GOOGLE_SEND_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(main, "_AUDIO_SEND_TIMEOUT_SECONDS", 0.05)
     with client.websocket_connect(
         "/ws/audio", headers={"origin": "http://testserver"}
     ) as websocket:
@@ -1362,7 +1567,7 @@ def test_disconnect_during_final_drain_cancels_paid_request_without_retry(
     fake.translation_release = threading.Event()
     fake.exit_hangs = slow_close
     fake.session = StopSequenceSession([(0, "přijatý text")])
-    monkeypatch.setattr(main, "_GOOGLE_CLOSE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(main, "_CONNECTION_CLOSE_TIMEOUT_SECONDS", 0.3)
     slots = ObservedSlots()
     monkeypatch.setattr(main, "_audio_session_slots", slots)
     if trigger == "session_limit":

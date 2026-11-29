@@ -2,30 +2,30 @@
 
 Jednoúčelová webová aplikace pro živý překlad české řeči do angličtiny a
 ruštiny. Nemá volbu enginu, modelu, jazyků ani velikosti audio bloků. Hlavní STT
-je opět **Web Speech** (`cs-CZ`, continuous, interim). Server dostává jen české
-přepisy a překládá je přes Google. Dosavadní Google audio je **automatická
-záloha** při nedostupnosti nebo selhání Web Speech. API klíč zůstává na serveru.
+je **Web Speech** (`cs-CZ`, continuous, interim). Server dostává české
+přepisy. Správce nasazení volí Google nebo OpenAI pro překlad a pro záložní
+přepis mikrofonu. Výchozí poskytovatel je Google. API klíč zůstává na serveru.
 
 ```text
 mikrofon → Web Speech → /ws/transcript (český interim/final)
-  → jeden Flash-Lite požadavek
+  → jeden požadavek na překlad přes Gemini nebo GPT-6 Luna
   → {"en": "…", "ru": "…"}
 
 automatická záloha:
 mikrofon → /ws/audio (PCM16, mono, 16 kHz)
-  → gemini-3.5-transcribe-live (cs-CZ, SMART) → stejný překlad EN + RU
+  → Google Live Transcribe nebo OpenAI Realtime → stejný překlad EN + RU
 ```
 
 ## Pevné chování
 
-- Web Speech posílá průběžné hypotézy i finaly rovnou do překladače. Při této
-  cestě se placené Google Live STT **vůbec neotevírá**. PCM se používá jen
-  místně pro statistiky a kontrolu, zda rozpoznávání nezamrzlo.
-- Google záloha používá `gemini-3.5-transcribe-live`, jazyk `cs-CZ` a `SMART`.
-- Pro časté průběžné překlady se používá `gemini-3.1-flash-lite` s minimálním
+- Web Speech posílá průběžné hypotézy i finaly rovnou do překladače. PCM
+  zůstává v prohlížeči pro statistiky a kontrolu, zda rozpoznávání nezamrzlo.
+- Google záloha používá `gemini-3.5-transcribe-live`, jazyk `cs-CZ` a `VERBATIM`.
+  Každý final tak obsahuje jediný řečový úsek, který lze přidat do historie.
+- Pro průběžné překlady v režimu Google se používá `gemini-3.1-flash-lite` s minimálním
   thinking. Původní 2.5 v nasazeném projektu vracel 404; dostupnost 3.1 byla
   ověřena skutečným strukturovaným požadavkem.
-- Každý finální přepis se ihned překládá přes `gemini-3.5-flash-lite`.
+- V režimu Google se finální přepisy překládají přes `gemini-3.5-flash-lite`.
 - EN a RU vzniknou v jednom structured-output požadavku a do prohlížeče dorazí
   atomicky v jednom JSON objektu.
 - Rychle se měnící interim hypotézy se slučují na jeden průběžný požadavek a
@@ -38,23 +38,31 @@ mikrofon → /ws/audio (PCM16, mono, 16 kHz)
   koordinace; výchozí Docker spouští jeden worker.
   Pokud se tabulka zaplní aktivními blokacemi, nová adresa dostane HTTP 429
   do vypršení první blokace.
-- Přenosová fronta prohlížeče má pevný limit 16 000 B (0,5 s PCM). Pokud síť
-  nestíhá, mikrofon se zastaví a v historii zůstane upozornění na možnou mezeru.
+- Prohlížeč drží nejvýše 16 000 B odesílaného PCM (0,5 s) a pro text má
+  samostatnou frontu se 160 KiB. Server vyrovná krátký výpadek spojením fronty
+  až 32 rámců (3,2 s) a řízené rychlosti odesílání. Při zaplnění fronty se
+  mikrofon zastaví a na obrazovce zůstane upozornění na možnou mezeru.
 - Aplikace neukládá audio ani přepisy. Web Speech může audio zpracovávat přes
   službu výrobce prohlížeče; nejde o záruku offline rozpoznávání.
 
 ## Web Speech a automatická záloha
 
 Bez podpory `SpeechRecognition` / `webkitSpeechRecognition` se rovnou spustí
-Google záloha. Při chybě rozpoznávací služby nebo alespoň 6 s výraznějšího audia
+záloha zvoleného poskytovatele. Při chybě rozpoznávací služby nebo alespoň 6 s výraznějšího audia
 bez výsledků po dobu 8 s se Web Speech zastaví. Již přijaté finaly se nejprve
-dopřeloží, potom se automaticky spustí Google. Během přechodu se nic nenahrává
+dopřeloží, potom se spustí záložní přepis. Během přechodu se nic nenahrává
 do skryté fronty; rozpracovaná řeč může chybět a v historii zůstane upozornění.
-Délka přechodu závisí na frontě finalů a dostupnosti Google, není bezešvý.
+Délka přechodu závisí na frontě finalů a dostupnosti poskytovatele.
 Tlačítkem „Zrušit přepnutí“ lze automatický start zálohy zrušit.
 
-Pouhé ticho (`no-speech`) zálohu nespustí; běžně ukončený prázdný běh se
-obnoví. Zamítnutí mikrofonu/rozpoznávání se neobchází jinou službou. Chyba
+Po deseti sekundách dokončování se zobrazí možnost „Ukončit čekání“.
+Bez zásahu dál dobíhají všechny přijaté finální překlady. Ruční ukončení označí
+závěr jako nepotvrzený. Odpojení zařízení nebo chyba zpracování mikrofonu také
+zastaví snímání. Pokud prohlížeč při přepnutí pozastaví zvuk, nabídne nový Start.
+
+Po tichu (`no-speech`) se běžně ukončený prázdný běh obnoví. Když uživatel
+mikrofon zamítne nebo prohlížeč rozpoznávání zruší (`aborted`), přijaté
+finaly doběhnou a další snímání vyžaduje stisk tlačítka Spustit. Chyba
 překladače nebo spojení se serverem také není důvod zapínat jiné STT.
 
 Stop u Web Speech zavolá `recognition.stop()` a až 3 s přijímá poslední finaly
@@ -99,13 +107,11 @@ Pokud interim selže, zůstane viditelné upozornění a mikrofon i finaly pokra
 Statistiky aktuální relace ukazují délku zachyceného audia, úroveň mikrofonu,
 počty zobrazených interim/final párů a počty STT hypotéz/finalů. Časy v ms:
 
-- **STT první:** první PCM rámec → první přepis, včetně úvodního ticha. Web
-  Speech se měří v prohlížeči, Google záloha na serveru; nejde o end-to-end
-  latenci každé věty.
-- **Překlad:** poslední Google překladový požadavek, včetně retry finalu.
-- **Čekání:** fronta a slučování před spuštěním vybraného překladu.
-- **Připojení:** WebSocket (u zálohy i příprava Google STT), bez povolování
-  mikrofonu a startu Web Speech; není RTT.
+- **STT první** měří dobu od prvního rámce PCM k prvnímu přepisu včetně
+  úvodního ticha. Web Speech měří čas v prohlížeči, záložní přepis na serveru.
+- **Překlad** zahrnuje poslední překladový požadavek a případné opakování finalu.
+- **Čekání** měří dobu ve frontě a slučování před spuštěním překladu.
+- **Připojení** měří otevření WebSocketu včetně přípravy záložního přepisu.
 
 Rozhraní používá atomic design bez dalšího frameworku: sdílené CSS tokeny,
 atomy tlačítek/ikon/statistik, molekuly jazykového páru a lištu jako organismus.
@@ -143,8 +149,8 @@ na Google službě; místní testy nedokážou zaručit její bezchybný provoz.
 
 ## Cena a limit relace
 
-Při Web Speech se platí jen textové překlady v Gemini, nikoli Google Live STT.
-Následující cena audia se uplatní pouze u zálohy.
+Při Web Speech se u zvoleného poskytovatele platí za textový překlad.
+Následující ceny jsou pro výchozí režim Google.
 Live Transcribe stojí orientačně **$0.009 za minutu audia**, tedy přibližně
 **$0.09 za plnou desetiminutovou relaci**. K tomu se přičte textový překlad:
 
@@ -199,8 +205,8 @@ relaci se čistí pouze spekulativní interim, nikoli historie.
 
 ## Spuštění
 
-Produkční a CI runtime: Python 3.12. Dále je potřeba Google Gemini API klíč;
-pro kompletní vývojové testy také Node.js 24 (bez npm závislostí).
+Produkce a CI používají Python 3.12. Pro živé titulky potřebujete klíč
+zvoleného poskytovatele. Pro kompletní vývojové testy stačí Python a Node.js 24.
 
 ```bash
 python -m venv .venv
@@ -209,7 +215,7 @@ pip install -r requirements.txt -r requirements-dev.txt
 cp .env.example .env
 ```
 
-V `.env` nastavte alespoň:
+Pro výchozí konfiguraci Google nastavte v `.env` přístupové údaje.
 
 ```dotenv
 GEMINI_API_KEY=...
@@ -232,7 +238,10 @@ Proměnné prostředí určují přístup k aplikaci a umístění provozního n
 
 | Proměnná | Výchozí hodnota | Význam |
 |---|---|---|
-| `GEMINI_API_KEY` | — | Povinný serverový Google Gemini API klíč. |
+| `CAPTION_PROVIDER` | `google` | Poskytovatel překladu a záložního přepisu, `google` nebo `openai`. |
+| `GEMINI_API_KEY` | — | Serverový klíč pro režim Google. |
+| `OPENAI_API_KEY` | — | Serverový klíč pro režim OpenAI. |
+| `OPENAI_TRANSLATION_TRANSPORT` | `http` | Streamované Responses přes HTTP, nebo `websocket` pro trvalé spojení v rámci jedné relace. |
 | `APP_PASSWORD` | — | Heslo aplikace, pokud je přihlášení zapnuté. |
 | `ADMIN_PASSWORD` | — | Samostatné heslo pro správce endpointů. Prázdná hodnota vypne administraci. |
 | `ENDPOINT_SETTINGS_PATH` | `data/endpoint-settings.sqlite3` v projektu | Cesta k databázi nastavení. V Dockeru je výchozí adresář `/app/data`. |
@@ -244,6 +253,26 @@ Proměnné prostředí určují přístup k aplikaci a umístění provozního n
 | `ALLOWED_ORIGINS` | stejný host | Volitelný seznam přesných WebSocket originů oddělený čárkou. |
 | `PORT` | `8000` | Port použitý Docker startovacím příkazem. |
 | `FORWARDED_ALLOW_IPS` | Uvicorn default | Důvěryhodné proxy pro `X-Forwarded-*`. |
+
+### Přepis a překlad přes OpenAI
+
+Nastavte `CAPTION_PROVIDER=openai` a `OPENAI_API_KEY`. Kontrola
+`/health/ready` ověřuje konfiguraci zvoleného poskytovatele. U obou cest
+vzniká anglický i ruský titulek v jednom strukturovaném výsledku modelu
+`gpt-6-luna` v režimu Fast s `reasoning.effort=none`. První náhled se může
+začít překládat ihned. Shodný potvrzený text z téhož úseku může využít již
+rozpracovaný nebo ověřený překlad. [Fast mode](https://developers.openai.com/api/docs/guides/fast-mode)
+
+Záložní mikrofon posílá stejné 16kHz PCM jako v režimu Google. Server jej
+průběžně převzorkuje na 24 kHz pro `gpt-live-transcribe`, s českým jazykem a
+nízkým zpožděním. Na hranici úseku nebo při Stop potvrdí zbývající audio.
+Finální text přiřadí podle `item_id` a předá ho k překladu v pořadí řeči.
+[Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
+
+Pro měření trvalého spojení nastavte `OPENAI_TRANSLATION_TRANSPORT=websocket`.
+Při Start se připraví společné instrukce pomocí `generate: false`. Náhledy a
+finaly používají odlišná `stream_id` a navazují na stejný přípravný požadavek.
+[Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
 
 ### Administrace endpointů
 
@@ -295,7 +324,7 @@ Každá relace má náhodné serverové `session_id`, každý vybraný překlad 
 
 - `session_open`, `session_ready`, `session_stop_requested`,
   `session_disconnect`, `session_close_requested`, `session_close`: životní
-  cyklus, cesta `web_speech` / `google_audio`, close kód a výsledek ukončení.
+  cyklus, cesta `web_speech`, `google_audio` nebo `openai_audio`, close kód a výsledek ukončení.
 - `stt_progress`: počty přijatých přepisů a délka vstupu ve znacích. První přepis
   a každý final jsou viditelné; interim souhrn nejvýše jednou za 5 s.
 - `translation_started`, `translation_succeeded`, `translation_failed`,
@@ -309,13 +338,13 @@ Každá relace má náhodné serverové `session_id`, každý vybraný překlad 
   a zrušených překladů i retry. `completed` znamená dokončené ukončení relace,
   nikoli záruku úspěchu všech překladů; zkontrolujte také počty selhání.
 
-`first_transcript_ms_since_session` měří čas od otevření serverové relace,
-nikoli od začátku řeči. `first_stt_ms` je na serveru dostupné pouze u Google
-audio zálohy. `audio_bytes` počítá PCM pokusně předané Google záloze (nepotvrzuje
-jeho zpracování); na Web Speech cestě je vždy nula. Úspěšný překlad v logu
-znamená odeslání do WebSocketu, nikoli potvrzené vykreslení na klientovi.
-`timeout_ms` je limit jednoho pokusu; `translation_ms` u finalu zahrnuje
-i případný retry. Zrušený požadavek negarantuje nulovou cenu na straně Googlu.
+`first_transcript_ms_since_session` měří čas od otevření serverové relace.
+Audio záloha měří `first_stt_ms` od prvního rámce do přepisu a v `audio_bytes`
+počítá bajty předávané poskytovateli. Na textové cestě je počet bajtů nula.
+`translation_ms` u finalu zahrnuje i případné opakování. Čas odeslání do
+WebSocketu je v serverovém logu, vykreslení lze měřit v prohlížeči.
+`provider_usage` obsahuje počty tokenů, pokud je překladový poskytovatel vrátí.
+Při zrušení nebo výpadku může být požadavek účtovaný i bez počítadel.
 
 Logy neobsahují přepisy, překlady, audio, cookies, klíče, celé providerové
 odpovědi ani texty výjimek. Povolené jsou jen pevné kódy a číselné metriky.
@@ -333,8 +362,9 @@ docker run --rm --env-file .env -p 8000:8000 czech-live-translator
 ```
 
 Kontejner běží pod neprivilegovaným uživatelem. `GET /health/live` ověřuje běh
-procesu a `GET /health/ready` vrací 200 pouze s použitelnou Google a auth
-konfigurací. Při chybě vrátí HTTP 503 s tělem `{"status":"not_ready"}`.
+procesu. `GET /health/ready` ověří konfiguraci zvoleného poskytovatele,
+přihlášení a čitelnost uloženého nastavení endpointů. Při chybě vrátí
+HTTP 503 s tělem `{"status":"not_ready"}`. Kontrola neúčtuje API požadavek.
 Důvody chybné konfigurace aplikace zapíše do serverového logu při startu.
 Docker `HEALTHCHECK` používá `/health/ready`.
 
@@ -344,8 +374,10 @@ Pokud nastavujete vlastní Healthcheck v Coolify, použijte typ **CMD** a přík
 3 pokusy). Kontrola používá pouze Python a runtime `PORT`; HTTP kontrola z UI
 Coolify vyžaduje `curl` nebo `wget`, které tento malý image neobsahuje.
 
-Za reverzní proxy povolte WebSocket upgrade, používejte HTTPS a správně nastavte
-`FORWARDED_ALLOW_IPS` i `ALLOWED_ORIGINS`.
+Za reverzní proxy povolte WebSocket upgrade. Pro HTTPS administraci nastavte
+`FORWARDED_ALLOW_IPS` na adresu nebo podsíť důvěryhodné proxy, která posílá
+`X-Forwarded-Proto: https`. Při ukládání administrace porovnává schéma
+i hostitele. `ALLOWED_ORIGINS` řídí povolené zdroje WebSocketů.
 
 ## Kontroly
 
@@ -361,5 +393,4 @@ docker build .
 
 CI provádí audit runtime závislostí, pytest (včetně Node regresí nad skutečným
 prezentačním a audio skriptem s náhradami browser API), validaci Dockerfile a sestavení
-produkčního obrazu. Tyto testy nevolají placené Google API a nenahrazují ověření
-skutečného mikrofonu a sítě v prohlížeči.
+produkčního obrazu. Testy v CI používají náhrady externích API.

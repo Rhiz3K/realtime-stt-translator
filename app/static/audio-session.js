@@ -2,12 +2,20 @@
   "use strict";
 
   const toggle = document.getElementById("toggle");
+  const forceFinish = document.getElementById("force-finish");
   const status = document.getElementById("status");
+  const provider = document.getElementById("dashboard").dataset.audioProvider === "OpenAI" ? "OpenAI" : "Google";
   const ui = window.createTranslatorUI();
   const {clearInterim, renderInterim, renderFinal} = ui;
   // Half a second of PCM. Abort explicitly before latency can grow into
   // seconds or a recovered connection can exceed the server's burst limit.
   const MAX_BUFFERED_AUDIO_BYTES = 16000;
+  // Room for a 12,000-code-point draft and its final, even with six-byte
+  // JSON escapes. Every text send leaves space for the ASCII Stop message.
+  const MAX_BUFFERED_TEXT_BYTES = 160 * 1024;
+  const STOP_MESSAGE = JSON.stringify({type: "stop"});
+  const encoder = new TextEncoder();
+  const DRAIN_ACTION_DELAY_MS = 10000;
 
   let socket = null;
   let mediaStream = null;
@@ -15,32 +23,34 @@
   let sourceNode = null;
   let captureNode = null;
   let silentGain = null;
-  let running = false;
-  let starting = false;
-  let stopping = false;
+  let phase = "idle";
   let stopSent = false;
   let generation = 0;
   let flushTimer = null;
+  let drainTimer = null;
   let errorShown = false;
-  let sessionEnded = false;
-  let audioSent = false;
+  let hadInput = false;
   let terminalErrorReceived = false;
   let speech = null;
   let primary = false;
   let fallbackPending = false;
+  let retryBackup = false;
 
   function setStatus(text, state = "idle") {
     status.textContent = text;
     status.dataset.state = state;
   }
 
-  function setButton(active, disabled = false) {
-    toggle.dataset.active = active ? "true" : "false";
-    toggle.textContent = active ? (stopping ? "Dokončuji…" : "Zastavit") : "Spustit mikrofon";
-    toggle.disabled = disabled;
+  function updateButton() {
+    toggle.dataset.active = String(phase !== "idle");
+    toggle.disabled = phase === "draining" && !fallbackPending;
+    if (phase === "idle") toggle.textContent = retryBackup ? `Spustit zálohu ${provider}` : "Spustit mikrofon";
+    else if (phase === "starting") toggle.textContent = "Zrušit spuštění";
+    else if (phase === "listening") toggle.textContent = "Zastavit";
+    else toggle.textContent = fallbackPending ? "Zrušit přepnutí" : "Dokončuji…";
   }
 
-  function showError(code) {
+  function showError(code, detail) {
     const messages = {
       audio_too_large: "Zvukový rámec je příliš velký.",
       audio_rate_exceeded: "Zvuk přicházel rychleji než v reálném čase.",
@@ -50,31 +60,46 @@
       transcript_rate_exceeded: "Přepisy přicházely příliš rychle. Relace byla zastavena.",
       speech_denied: "Rozpoznávání nebo mikrofon nebyl povolen. Povolte jej v prohlížeči.",
       server_busy: "Server právě obsluhuje maximum živých relací.",
-      google_rate_limited: "Google je právě vytížený. Zkuste to za chvíli.",
-      google_timeout: "Google neodpověděl včas.",
-      google_unavailable: "Google překlad je dočasně nedostupný.",
+      settings_unavailable: "Server nemůže načíst nastavení titulků. Obraťte se na správce.",
+      audio_idle: "Server 30 sekund neobdržel zvuk. Zkontrolujte mikrofon a spusťte relaci znovu.",
+      [`${provider.toLowerCase()}_rate_limited`]: `Služba ${provider} je právě vytížená. Zkuste to za chvíli.`,
+      [`${provider.toLowerCase()}_timeout`]: `Služba ${provider} neodpověděla včas.`,
+      [`${provider.toLowerCase()}_unavailable`]: `Služba ${provider} je dočasně nedostupná.`,
       interim_translation_failed: "Průběžný překlad je dočasně nedostupný. Finální překlad pokračuje.",
       translation_failed: "Jeden konečný překlad se nepodařilo vytvořit.",
       transcription_incomplete: "Závěr řeči nebyl potvrzen. Hotové překlady zůstávají; poslední část může chybět.",
-      audio_backpressure: "Síť nestíhá přenášet zvuk. Relace byla zastavena; závěr může chybět.",
+      audio_backpressure: "Přenos zvuku se zpozdil. Relace byla zastavena a závěr může chybět.",
       translation_backlog_full: "Překlad nestíhá přijímanou řeč. Spusťte novou relaci.",
       session_limit: "Relace dosáhla časového limitu. Po dokončení překladů spusťte novou.",
       audio_unavailable: "Tento prohlížeč neumí bezpečně zpracovat mikrofon.",
       session_failed: "Relace byla přerušena. Zkuste ji spustit znovu."
     };
     errorShown = true;
-    const message = messages[code] || "Překlad se nepodařilo dokončit.";
+    const message = detail || messages[code] || "Překlad se nepodařilo dokončit.";
     if (code === "transcription_incomplete") {
-      setStatus("Zastaveno · závěr nepotvrzen", "warning");
+      setStatus(detail || "Zastaveno · závěr nepotvrzen", "warning");
     } else {
       setStatus(message, "error");
     }
     ui.showError(code, message);
   }
 
-  async function releaseAudio() {
+  function stopMicrophone() {
+    const stream = mediaStream;
+    mediaStream = null;
+    stream?.getTracks().forEach(track => {
+      track.onended = null;
+      track.stop();
+    });
+  }
+
+  function releaseAudio(keepContext = false) {
+    speech?.dispose();
+    speech = null;
+    if (audioContext) audioContext.onstatechange = null;
     if (sourceNode) sourceNode.disconnect();
     if (captureNode) {
+      captureNode.onprocessorerror = null;
       captureNode.port.onmessage = null;
       captureNode.port.close();
       captureNode.disconnect();
@@ -83,81 +108,120 @@
     sourceNode = null;
     captureNode = null;
     silentGain = null;
-    if (mediaStream) mediaStream.getTracks().forEach((track) => track.stop());
-    mediaStream = null;
+    stopMicrophone();
+    if (keepContext) return;
     const closingContext = audioContext;
     audioContext = null;
     if (closingContext && closingContext.state !== "closed") {
-      try { await closingContext.close(); } catch (_) { /* already closing */ }
+      // Tracks and graph are detached. A pending resume/close must not lock
+      // the controls or regain ownership when the next session starts.
+      void closingContext.close().catch(() => {});
     }
   }
 
-  async function reset(closeSocket = true) {
-    const resetGeneration = ++generation;
+  function isCurrent(run, activeSocket) {
+    return run === generation && socket === activeSocket;
+  }
+
+  function finishFlush(confirmed) {
+    if (flushTimer === null) return;
     clearTimeout(flushTimer);
     flushTimer = null;
-    speech?.dispose();
-    speech = null;
+    if (!confirmed) {
+      showError("transcription_incomplete", "Zpracování posledního zvukového rámce nebylo potvrzeno. Závěr řeči může chybět.");
+    }
+  }
+
+  function reset({completed = false, keepContext = false, closeCode = 1000} = {}) {
+    ++generation;
+    finishFlush(false);
+    clearTimeout(drainTimer);
+    drainTimer = null;
+    forceFinish.hidden = true;
     const closingSocket = socket;
     socket = null;
-    stopping = true;
-    setButton(false, true);
-    const released = releaseAudio();
-    if (closeSocket && closingSocket && closingSocket.readyState < WebSocket.CLOSING) {
-      closingSocket.close(1000, "Client reset");
+    releaseAudio(keepContext);
+    if (closingSocket && closingSocket.readyState < WebSocket.CLOSING) {
+      closingSocket.close(closeCode);
     }
-    await released;
-    if (resetGeneration !== generation) return;
-    running = false;
-    starting = false;
-    stopping = false;
+    fallbackPending = false;
+    phase = "idle";
     stopSent = false;
-    setButton(false, false);
-    if (!errorShown) setStatus(sessionEnded ? "Zastaveno" : "Připraveno");
+    updateButton();
+    if (!errorShown) setStatus(completed ? "Zastaveno" : "Připraveno");
     ui.endSession(status.textContent, status.dataset.state);
   }
 
-  function abortCongestedSession(run, activeSocket) {
-    if (run !== generation || socket !== activeSocket || stopSent) return;
-    showError("audio_backpressure");
-    stopSent = true;
-    const released = reset(false);
-    activeSocket.close(4000, "Audio network backlog");
-    void released;
+  function beginDrain() {
+    if (phase !== "draining") {
+      phase = "draining";
+      ui.stopping();
+    }
+    updateButton();
+  }
+
+  function offerForceFinish(run, activeSocket) {
+    if (drainTimer !== null) return;
+    // Healthy FIFO drains can take minutes. Only an explicit click abandons
+    // them. A half-open connection must still leave the user an exit.
+    drainTimer = setTimeout(() => {
+      if (isCurrent(run, activeSocket) && phase === "draining") forceFinish.hidden = false;
+    }, DRAIN_ACTION_DELAY_MS);
+  }
+
+  function warnTextBackpressure() {
+    showError("transcription_incomplete", "Síť nestíhá odesílat přepisy. Poslední část řeči může chybět.");
   }
 
   function sendStop(run, activeSocket) {
-    if (run !== generation || socket !== activeSocket || stopSent) return;
-    if (activeSocket.bufferedAmount > MAX_BUFFERED_AUDIO_BYTES) {
-      abortCongestedSession(run, activeSocket);
+    if (!isCurrent(run, activeSocket) || stopSent) return;
+    stopSent = true;
+    finishFlush(false);
+    releaseAudio(fallbackPending);
+    if (activeSocket.readyState !== WebSocket.OPEN) {
+      showError("transcription_incomplete");
+      reset();
       return;
     }
-    stopSent = true;
-    clearTimeout(flushTimer);
-    flushTimer = null;
-    if (activeSocket.readyState === WebSocket.OPEN) {
-      activeSocket.send(JSON.stringify({type: "stop"}));
-    } else {
-      void reset();
+    if (primary && activeSocket.bufferedAmount + STOP_MESSAGE.length > MAX_BUFFERED_TEXT_BYTES) {
+      warnTextBackpressure();
+      reset({closeCode: 4000});
+      return;
     }
+    if (!primary && activeSocket.bufferedAmount > MAX_BUFFERED_AUDIO_BYTES) {
+      showError("audio_backpressure");
+      reset({closeCode: 4000});
+      return;
+    }
+    activeSocket.send(STOP_MESSAGE);
+    offerForceFinish(run, activeSocket);
+  }
+
+  function captureInterrupted(run) {
+    if (run !== generation || stopSent || phase === "idle") return;
+    fallbackPending = false;
+    const wasStarting = phase === "starting";
+    beginDrain();
+    showError("transcription_incomplete", "Záznam mikrofonu byl přerušen. Závěr řeči nebyl potvrzen.");
+    if (wasStarting) reset();
+    else sendStop(run, socket);
   }
 
   function speechFailed(run, activeSocket, code) {
-    if (run !== generation || socket !== activeSocket || stopping) return;
+    if (!isCurrent(run, activeSocket) || phase !== "listening") return;
+    if (code === "track-ended") { captureInterrupted(run); return; }
     const denied = ["not-allowed", "service-not-allowed"].includes(code);
-    fallbackPending = !denied;
-    stopping = true;
-    if (denied) showError("speech_denied");
-    else {
-      errorShown = true;
-      ui.showError("transcription_incomplete", "Web Speech vypadl. Přechod na Google zálohu může vynechat rozpracovanou řeč; přijaté finaly se dopřeloží.");
-      setStatus("Web Speech nedostupný · dokončuji finaly a připojím Google zálohu…", "warning");
+    fallbackPending = !denied && code !== "aborted";
+    beginDrain();
+    if (denied) {
+      if (hadInput) showError("transcription_incomplete");
+      showError("speech_denied");
+    } else if (fallbackPending) {
+      showError("transcription_incomplete", `Web Speech vypadl. Část řeči před spuštěním zálohy ${provider} může chybět.`);
+      setStatus(`Web Speech nedostupný · dokončuji překlady před přepnutím na zálohu ${provider}…`, "warning");
+    } else {
+      showError("transcription_incomplete", "Rozpoznávání řeči bylo přerušeno. Závěr řeči nebyl potvrzen.");
     }
-    // Keep the Stop control usable during the drain so the user can cancel
-    // automatic fallback. No audio is secretly recorded/queued in this gap.
-    setButton(true, denied);
-    if (!denied) toggle.textContent = "Zrušit přepnutí";
-    void releaseAudio();
     sendStop(run, activeSocket);
   }
 
@@ -165,107 +229,135 @@
     speech = window.createSpeechCapture({
       audioTrack: mediaStream.getAudioTracks()[0],
       onTranscript(type, text) {
-        if (run !== generation || socket !== activeSocket || stopSent) return;
-        if (activeSocket.bufferedAmount > MAX_BUFFERED_AUDIO_BYTES) {
-          abortCongestedSession(run, activeSocket);
+        if (!isCurrent(run, activeSocket) || stopSent || activeSocket.readyState !== WebSocket.OPEN) return;
+        const message = JSON.stringify({type, text});
+        const available = MAX_BUFFERED_TEXT_BYTES - activeSocket.bufferedAmount - STOP_MESSAGE.length;
+        if (message.length > available || encoder.encode(message).byteLength > available) {
+          beginDrain();
+          warnTextBackpressure();
+          sendStop(run, activeSocket);
           return;
         }
-        activeSocket.send(JSON.stringify({type, text}));
+        activeSocket.send(message);
+        if (text) hadInput = true;
       },
       onFirstStt(value) {
-        if (run === generation && socket === activeSocket) ui.telemetry({first_stt_ms: value});
+        if (isCurrent(run, activeSocket)) ui.telemetry({first_stt_ms: value});
       },
       onFailure(code) { speechFailed(run, activeSocket, code); },
       onStopped(confirmed) {
-        if (run !== generation || socket !== activeSocket) return;
+        if (!isCurrent(run, activeSocket)) return;
         if (!confirmed) showError("transcription_incomplete");
-        void releaseAudio();
         sendStop(run, activeSocket);
       }
     });
     speech.start();
   }
 
-  async function beginCapture(run) {
-    if (run !== generation || stopping || captureNode) return;
+  function offerBackupRetry() {
+    retryBackup = true;
+    errorShown = true;
+    setStatus(`Pro pokračování spusťte zálohu ${provider} tlačítkem.`, "warning");
+    reset();
+  }
+
+  async function beginCapture(run, reuseContext) {
+    if (run !== generation || phase !== "starting" || captureNode) return;
     if (!audioContext || !mediaStream) throw new Error("Audio capture is not ready.");
     const activeSocket = socket;
     const activeContext = audioContext;
+    if (reuseContext && activeContext.state !== "running") { offerBackupRetry(); return; }
 
     sourceNode = audioContext.createMediaStreamSource(mediaStream);
     captureNode = new AudioWorkletNode(audioContext, "pcm16-capture");
     const activeCapture = captureNode;
     silentGain = audioContext.createGain();
     silentGain.gain.value = 0;
+    captureNode.onprocessorerror = () => {
+      if (isCurrent(run, activeSocket) && captureNode === activeCapture) captureInterrupted(run);
+    };
     captureNode.port.onmessage = (event) => {
-      if (run !== generation || socket !== activeSocket || captureNode !== activeCapture) return;
+      if (!isCurrent(run, activeSocket) || captureNode !== activeCapture) return;
       if (event.data instanceof ArrayBuffer) {
         if (activeSocket.readyState === WebSocket.OPEN && !stopSent) {
           if (primary) {
-            // Meter and watchdog only: never send PCM to Google on this path.
-            if (!stopping) {
-              audioSent = true;
+            // The primary path uses PCM only for the local meter and watchdog.
+            if (phase === "listening") {
+              hadInput = true;
               ui.audioFrame(event.data);
               speech?.audioFrame(event.data);
             }
             return;
           }
           if (activeSocket.bufferedAmount + event.data.byteLength > MAX_BUFFERED_AUDIO_BYTES) {
-            abortCongestedSession(run, activeSocket);
+            showError("audio_backpressure");
+            reset({closeCode: 4000});
             return;
           }
           activeSocket.send(event.data);
-          audioSent = true;
+          hadInput = true;
           ui.audioFrame(event.data);
         }
-      } else if (event.data && event.data.type === "flushed" && stopping) {
+      } else if (event.data && event.data.type === "flushed" && !primary && phase === "draining") {
+        finishFlush(true);
         sendStop(run, activeSocket);
       }
     };
+    if (activeContext.state !== "running") await activeContext.resume();
+    if (!isCurrent(run, activeSocket) || phase !== "starting") return;
+    if (activeContext.state !== "running" || mediaStream.getAudioTracks()[0].readyState === "ended") {
+      captureInterrupted(run);
+      return;
+    }
     sourceNode.connect(captureNode);
     captureNode.connect(silentGain);
     silentGain.connect(audioContext.destination);
-    if (activeContext.state !== "running") await activeContext.resume();
-    if (run !== generation || socket !== activeSocket || stopping) return;
     ui.connected();
-    running = true;
-    starting = false;
-    setButton(true, false);
+    phase = "listening";
+    retryBackup = false;
+    updateButton();
     setStatus("Poslouchám…", "live");
     if (primary) beginSpeech(run, activeSocket);
   }
 
   async function start(forceBackup = false) {
-    if (starting || running || stopping) return;
+    if (phase !== "idle") return;
+    const reuseContext = audioContext !== null;
     const run = ++generation;
-    starting = true;
+    phase = "starting";
     errorShown = false;
-    sessionEnded = false;
-    audioSent = false;
+    hadInput = false;
     terminalErrorReceived = false;
-    fallbackPending = false;
+    retryBackup = forceBackup;
     primary = !forceBackup && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
-    document.getElementById("stt-engine").textContent = primary ? "Web Speech" : "Google záloha";
+    document.getElementById("stt-engine").textContent = primary ? "Web Speech" : `${provider} záloha`;
     ui.beginSession();
-    clearInterim();
-    setButton(true, false);
+    updateButton();
     setStatus("Čekám na mikrofon…");
     try {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextClass || !window.AudioWorkletNode) {
         throw new Error("AudioWorklet není v tomto prohlížeči dostupný.");
       }
-      try {
-        audioContext = new AudioContextClass({sampleRate: 16000, latencyHint: "interactive"});
-      } catch (_) {
-        audioContext = new AudioContextClass({latencyHint: "interactive"});
+      if (!reuseContext) {
+        try {
+          audioContext = new AudioContextClass({sampleRate: 16000, latencyHint: "interactive"});
+        } catch (_) {
+          audioContext = new AudioContextClass({latencyHint: "interactive"});
+        }
       }
 
-      // Start/resume while the click still carries user activation. Safari may
-      // reject a first resume attempted later from a WebSocket callback.
-      const audioReady = Promise.all([
-        audioContext.resume(),
-        audioContext.audioWorklet.addModule("/static/pcm-worklet.js")
+      // Automatic fallback keeps only the context activated by the Start
+      // click. Its old track and graph were released before the text drain.
+      const activeContext = audioContext;
+      activeContext.onstatechange = () => {
+        if (run !== generation || audioContext !== activeContext || activeContext.state === "running") return;
+        if (phase === "starting" && reuseContext) offerBackupRetry();
+        else if (phase !== "starting") captureInterrupted(run);
+      };
+      const audioReady = reuseContext ? Promise.resolve() : Promise.all([
+        activeContext.resume(),
+        activeContext.audioWorklet.addModule("/static/pcm-worklet.js")
       ]);
       const microphoneReady = navigator.mediaDevices.getUserMedia({
         audio: {
@@ -275,11 +367,16 @@
           autoGainControl: true
         }
       }).then((stream) => {
-        if (run !== generation || !starting) {
+        if (run !== generation || phase !== "starting") {
           stream.getTracks().forEach((track) => track.stop());
           return null;
         }
         mediaStream = stream;
+        const track = stream.getAudioTracks()[0];
+        track.onended = () => {
+          if (mediaStream === stream) captureInterrupted(run);
+        };
+        if (track.readyState === "ended") track.onended();
         return stream;
       });
       const [, acquiredStream] = await Promise.all([audioReady, microphoneReady]);
@@ -290,134 +387,132 @@
       socket = activeSocket;
       activeSocket.binaryType = "arraybuffer";
       activeSocket.addEventListener("open", () => {
-        if (run === generation && socket === activeSocket) {
-          setStatus(primary ? "Připojuji překlad…" : "Připojuji Google zálohu…");
+        if (isCurrent(run, activeSocket) && phase === "starting") {
+          setStatus(primary ? "Připojuji překlad…" : `Připojuji zálohu ${provider}…`);
         }
       });
       activeSocket.addEventListener("message", async (event) => {
-        if (run !== generation || socket !== activeSocket) return;
+        if (!isCurrent(run, activeSocket)) return;
         let message;
         try { message = JSON.parse(event.data); } catch (_) { return; }
         if (!message || typeof message.type !== "string") return;
         if (message.type === "ready") {
-          try { await beginCapture(run); }
+          try { await beginCapture(run, reuseContext); }
           catch (error) {
-            if (run !== generation || socket !== activeSocket) return;
+            if (!isCurrent(run, activeSocket)) return;
             showError("audio_unavailable");
-            await reset();
+            reset();
           }
         } else if (message.type === "interim_reset") {
-          if (!stopping) clearInterim();
+          if (phase !== "draining") clearInterim();
         } else if (
           (message.type === "interim" || message.type === "final") &&
           typeof message.en === "string" && typeof message.ru === "string"
         ) {
-          if (message.type === "interim" && stopping) return;
+          if (message.type === "interim" && phase === "draining") return;
           if (message.type === "interim") renderInterim(message.en, message.ru);
           else renderFinal(message.en, message.ru);
-          if (running && !stopping) {
+          if (phase === "listening") {
             errorShown = false;
             setStatus("Poslouchám…", "live");
           }
         } else if (message.type === "telemetry") {
           ui.telemetry(message);
         } else if (message.type === "error") {
-          if (message.code === "interim_translation_failed" && stopping) return;
-          showError(message.code);
+          if (message.code === "interim_translation_failed" && phase === "draining") return;
           if (!["translation_failed", "interim_translation_failed"].includes(message.code)) {
             fallbackPending = false;
-            speech?.dispose();
-            if (primary && message.code === "session_limit" && audioSent) {
+            beginDrain();
+            if (primary && message.code === "session_limit" && hadInput) {
               ui.showError("transcription_incomplete", "Časový limit přerušil Web Speech. Rozpracovaný závěr nemusí být úplný.");
             }
             terminalErrorReceived = message.code !== "session_limit";
-            stopping = true;
             stopSent = true;
-            clearTimeout(flushTimer);
-            flushTimer = null;
-            setButton(running, true);
-            await releaseAudio();
+            finishFlush(false);
+            releaseAudio();
+            offerForceFinish(run, activeSocket);
           }
+          showError(message.code);
         } else if (message.type === "ended") {
-          sessionEnded = true;
-          if (!errorShown) setStatus("Zastaveno");
+          // All accepted finals precede ended on this socket. A lost close
+          // handshake must not pin the UI or start a second drain.
+          const useBackup = fallbackPending;
+          if (useBackup && audioContext?.state !== "running") { offerBackupRetry(); return; }
+          reset({completed: true, keepContext: useBackup});
+          if (useBackup) void start(true);
         }
       });
       activeSocket.addEventListener("error", () => {
-        if (run === generation && socket === activeSocket) {
-          fallbackPending = false;
-          showError("session_failed");
-        }
-      });
-      activeSocket.addEventListener("close", async () => {
-        if (run !== generation || socket !== activeSocket) return;
-        // A transport close alone does not confirm that Stop drained the tail.
-        if (!sessionEnded && !terminalErrorReceived) {
-          if (stopping && audioSent) showError("transcription_incomplete");
-          else if (!stopping && !errorShown) showError("session_failed");
-        }
-        const useBackup = fallbackPending && sessionEnded;
+        if (!isCurrent(run, activeSocket)) return;
         fallbackPending = false;
-        await reset(false);
-        // reset increments exactly once; a newer user session supersedes this.
-        if (useBackup && generation === run + 1) await start(true);
+        if (phase === "starting") { showError("session_failed"); reset(); return; }
+        beginDrain();
+        showError("session_failed");
+        stopSent = true;
+        finishFlush(false);
+        releaseAudio();
+        offerForceFinish(run, activeSocket);
+      });
+      activeSocket.addEventListener("close", () => {
+        if (!isCurrent(run, activeSocket)) return;
+        // A transport close alone does not confirm that Stop drained the tail.
+        if (!terminalErrorReceived) {
+          if (phase === "draining" && (hadInput || fallbackPending)) showError("transcription_incomplete");
+          else if (phase !== "draining" && !errorShown) showError("session_failed");
+        }
+        reset();
       });
     } catch (error) {
       if (run !== generation) return;
-      generation += 1;
       errorShown = true;
       setStatus("Mikrofon není dostupný nebo nebyl povolen.", "error");
-      await reset();
+      reset();
     }
   }
 
-  async function stop() {
+  function stop() {
     if (fallbackPending) {
       fallbackPending = false;
-      setButton(true, true);
-      setStatus("Dokončuji překlad…");
+      releaseAudio();
+      updateButton();
+      setStatus("Přepnutí zrušeno · závěr nepotvrzen", "warning");
       return;
     }
-    if (stopping) return;
-    if (starting && !running) {
-      generation += 1;
-      await reset();
+    if (phase === "starting") {
+      reset();
       return;
     }
-    if (!running) return;
+    if (phase !== "listening") return;
     const run = generation;
     const activeSocket = socket;
-    stopping = true;
-    setButton(true, true);
+    beginDrain();
     setStatus("Dokončuji překlad…");
-    ui.stopping();
     if (primary) {
       // Recognition owns its microphone. Give stop() its final-result chance
       // before closing either the recognizer or the translation WebSocket.
       speech?.stop();
       return;
     }
-    if (mediaStream) mediaStream.getTracks().forEach((track) => track.stop());
+    stopMicrophone();
     if (sourceNode) sourceNode.disconnect();
-    if (captureNode) {
-      // Port delivery can stall with a suspended worklet. Never leave a paid
-      // Google session running just because the flush acknowledgement vanished.
-      flushTimer = setTimeout(() => sendStop(run, activeSocket), 250);
-      captureNode.port.postMessage({type: "flush"});
-    } else {
-      sendStop(run, activeSocket);
-    }
+    const missingFlush = () => sendStop(run, activeSocket);
+    flushTimer = setTimeout(missingFlush, 250);
+    try { captureNode.port.postMessage({type: "flush"}); }
+    catch (_) { missingFlush(); }
   }
 
   toggle.addEventListener("click", () => {
-    if (running || starting) void stop();
-    else void start();
+    if (phase === "idle") void start(retryBackup);
+    else stop();
+  });
+
+  forceFinish.addEventListener("click", () => {
+    if (phase !== "draining" || forceFinish.hidden) return;
+    showError("transcription_incomplete", "Čekání na dokončení bylo ukončeno. Některé překlady mohly zůstat nedoručené.");
+    reset();
   });
 
   window.addEventListener("beforeunload", () => {
-    fallbackPending = false;
-    speech?.dispose();
-    if (mediaStream) mediaStream.getTracks().forEach((track) => track.stop());
-    if (socket && socket.readyState === WebSocket.OPEN) socket.close();
+    if (phase !== "idle") reset();
   });
 })();

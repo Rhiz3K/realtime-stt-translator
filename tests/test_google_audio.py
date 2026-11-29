@@ -26,7 +26,7 @@ def test_live_config_is_fixed_clean_czech_transcription():
 
     assert [value.value for value in config.response_modalities] == ["TEXT"]
     assert config.input_audio_transcription.language_codes == ["cs-CZ"]
-    assert config.input_audio_transcription.mode.value == "SMART"
+    assert config.input_audio_transcription.mode.value == "VERBATIM"
     activity = config.realtime_input_config.automatic_activity_detection
     assert config.realtime_input_config.activity_handling.value == "NO_INTERRUPTION"
     assert activity.disabled is True
@@ -207,6 +207,51 @@ def test_final_transcript_wins_when_message_contains_both_fields():
 def test_empty_or_unrelated_google_message_is_ignored():
     assert google_audio.transcript_from_message(SimpleNamespace()) is None
     assert google_audio.transcript_from_message(_message(interim="  ")) is None
+
+
+def test_nonterminal_google_output_cannot_be_committed_even_with_valid_json():
+    async def scenario():
+        class Models:
+            async def generate_content(self, **_):
+                return SimpleNamespace(
+                    parsed={"en": "A", "ru": "А"},
+                    candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+                )
+
+        translator = google_audio.GeminiPairTranslator(SimpleNamespace(models=Models()))
+        with pytest.raises(google_audio.TranslationFailure):
+            await translator.translate("A", "final")
+
+    asyncio.run(scenario())
+
+
+def test_final_and_withdrawal_do_not_cancel_in_progress_browser_write():
+    async def scenario():
+        sending, release = asyncio.Event(), asyncio.Event()
+        history = []
+
+        class Translator:
+            async def translate(self, text, kind):
+                return {"en": text, "ru": text}
+
+        async def emit(message):
+            if message["type"] == "interim":
+                sending.set()
+                await release.wait()
+            history.append(message["type"])
+
+        actor = google_audio.TranslationCoordinator(Translator(), emit)
+        worker = asyncio.create_task(actor.run())
+        actor.submit("interim", "A")
+        await sending.wait()
+        actor.clear_interim()
+        actor.submit("final", "B")
+        actor.close()
+        release.set()
+        await asyncio.wait_for(worker, 1)
+        assert history == ["interim", "final"]
+
+    asyncio.run(scenario())
 
 
 class _Models:

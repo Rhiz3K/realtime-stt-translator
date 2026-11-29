@@ -2,11 +2,9 @@
 
 See `AGENTS.md` for the complete repository guidance.
 
-This is a single-purpose FastAPI app. Browser microphone audio is streamed as
-fixed PCM16/16 kHz frames to `/ws/audio`, proxied to Google Live Transcribe in
-fixed Czech SMART mode, then translated by one structured Flash-Lite request
-into an atomic English/Russian pair. There are no selectable engines,
-providers, languages, model sizes, or chunk controls.
+Browser Web Speech sends Czech text to `/ws/transcript`. The microphone backup
+sends PCM16/16 kHz to `/ws/audio`. The deployment selects Gemini or OpenAI.
+The UI receives English and Russian together in one validated result.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
