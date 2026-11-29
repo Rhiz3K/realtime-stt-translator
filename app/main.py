@@ -860,10 +860,10 @@ async def _close_audio_session(audio_session: object) -> None:
 async def _drain_translations(
     coordinator: TranslationCoordinator, translation_task: asyncio.Task[None]
 ) -> None:
-    # close() discards only the speculative interim. Accepted finals remain in
-    # the bounded FIFO and therefore have a finite worst-case drain time.
+    # The session deadline covers all admitted finals, including the extra
+    # capacity used after audio Stop. An individual translation has its own timeout.
     coordinator.close()
-    await asyncio.wait_for(translation_task, timeout=_final_drain_seconds(coordinator.settings))
+    await translation_task
 
 
 async def _end_audio_input(audio_session: object, send_lock: asyncio.Lock) -> None:
@@ -948,9 +948,9 @@ async def _finish_audio_session(
         # An ordered transcription failure preceded the missing or blocked successor.
         terminal_error = OpenAIUnavailable()
     drain_confirmed = getattr(audio_session, "drain_confirmed_finals", None)
-    confirmed_tail = coordinator.stopping_finals
+    confirmed_tail = ()
     if terminal_error is not None and drain_confirmed is not None:
-        confirmed_tail.extend(drain_confirmed())
+        confirmed_tail = tuple(drain_confirmed())
     if confirmed_tail:
         coordinator.clear_interim()
     coordinator.stop_previews()

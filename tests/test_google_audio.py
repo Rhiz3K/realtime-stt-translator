@@ -641,6 +641,50 @@ def test_confirmed_successors_wait_for_space_behind_accepted_finals(monkeypatch)
     asyncio.run(scenario())
 
 
+def test_stop_capacity_drains_before_eof_and_measures_the_wait_from_receipt(monkeypatch):
+    monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
+    clock = [10.0]
+    monkeypatch.setattr(google_audio, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def scenario():
+        captions, queue_ms = [], []
+        second_published = asyncio.Event()
+
+        class Translator:
+            async def translate(self, text, kind):
+                return {"en": text, "ru": text}
+
+        async def emit(pair):
+            captions.append(pair["en"])
+            if len(captions) == 2:
+                second_published.set()
+
+        async def report(event):
+            if event["stage"] == "translated":
+                queue_ms.append(event["queue_ms"])
+
+        actor = google_audio.TranslationCoordinator(Translator(), emit, report)
+        actor.submit("final", "první")
+        with pytest.raises(google_audio.TranslationBacklogFull):
+            actor.submit("final", "před zastavením")
+        actor.submit_stopping_final("druhá")
+        with pytest.raises(google_audio.TranslationBacklogFull):
+            actor.submit_stopping_final("přeplněná fronta")
+        clock[0] += 0.275
+        worker = asyncio.create_task(actor.run())
+        try:
+            await asyncio.wait_for(second_published.wait(), 1)
+            actor.submit_stopping_final("znovu")
+            actor.submit_stopping_final("znovu")
+        finally:
+            actor.close()
+            await worker
+        assert captions == ["první", "druhá", "znovu", "znovu"]
+        assert queue_ms == [275, 275, 0, 0]
+
+    asyncio.run(scenario())
+
+
 def test_telemetry_measures_provider_time_not_browser_send_time(monkeypatch):
     clock = [10.0]
     monkeypatch.setattr(google_audio.time, "monotonic", lambda: clock[0])

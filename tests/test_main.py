@@ -1583,6 +1583,55 @@ def test_stop_reads_google_eof_while_confirmed_captions_wait_for_translation(
         assert _receive_app_message(ws)["type"] == "ended"
 
 
+def test_google_stop_translates_a_second_burst_before_upstream_eof(google_client):
+    client, fake = google_client
+    stop_sent, batch_received = threading.Event(), threading.Event()
+
+    class ControlledSession(FakeGoogleSession):
+        async def send_realtime_input(self, **fields):
+            if "activity_end" in fields:
+                stop_sent.set()
+
+        async def receive(self):
+            async for message in super().receive():
+                yield message
+            batch_received.set()
+
+    fake.session = ControlledSession()
+    fake.translation_release = threading.Event()
+    size = google_audio.MAX_FINAL_BACKLOG
+    first_batch = [f"věta {i}" for i in range(1, size + 3)]
+    second_batch = [f"věta {i}" for i in range(size + 3, 2 * size + 3)]
+    with client.websocket_connect("/ws/audio", headers={"origin": "http://testserver"}) as ws:
+        def confirm(texts):
+            batch_received.clear()
+            ws.portal.call(fake.session.turns.put, [_event(final=text) for text in texts])
+            assert batch_received.wait(2)
+
+        def read_finals(texts):
+            for text in texts:
+                assert _receive_app_message(ws) == {
+                    "type": "final", "en": f"EN:{text}", "ru": f"RU:{text}"
+                }
+
+        assert _receive_app_message(ws)["type"] == "ready"
+        ws.send_bytes(bytes(3200))
+        try:
+            confirm(first_batch[:1])
+            assert fake.translation_started.wait(2)
+            confirm(first_batch[1:-1])
+            ws.send_json({"type": "stop"})
+            assert stop_sent.wait(2)
+            confirm(first_batch[-1:])
+        finally:
+            fake.translation_release.set()
+        read_finals(first_batch)
+        confirm(second_batch)
+        read_finals(second_batch)
+        ws.portal.call(fake.session.turns.put, main.errors.APIError(1000, "Normal closure"))
+        assert _receive_app_message(ws)["type"] == "ended"
+
+
 @pytest.mark.parametrize("trigger", ["stop", "session_limit"])
 def test_empty_session_finishes_without_stream_end_or_false_warning(
     google_client, monkeypatch, trigger

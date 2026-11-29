@@ -408,6 +408,7 @@ class _LatestTranslationQueue:
         self._event = asyncio.Event()
         self.final_space = asyncio.Event()
         self.final_space.set()
+        self.final_limit = MAX_FINAL_BACKLOG
         self._closed = False
         self.revision = 0
         self.segment = 0
@@ -421,7 +422,7 @@ class _LatestTranslationQueue:
     ) -> _TranslationWork:
         if self._closed:
             raise RuntimeError("translation queue is closed")
-        if kind == "final" and len(self._finals) >= MAX_FINAL_BACKLOG:
+        if kind == "final" and len(self._finals) >= self.final_limit:
             raise TranslationBacklogFull("final translation backlog is full")
         self.revision += 1
         work = _TranslationWork(
@@ -435,8 +436,10 @@ class _LatestTranslationQueue:
         if kind == "final":
             self._interim = None
             self._finals.append(work)
-            if len(self._finals) == MAX_FINAL_BACKLOG:
+            if len(self._finals) == self.final_limit:
                 self.final_space.clear()
+            else:
+                self.final_space.set()
             self.segment += 1
         else:
             self._interim = work
@@ -490,7 +493,6 @@ class TranslationCoordinator:
         self._audio_started_at: float | None = None
         self._first_stt_ms: int | None = None
         self._queue = _LatestTranslationQueue()
-        self.stopping_finals: list[str] = []
         self._active_interim: asyncio.Task[None] | None = None
         self._active_interim_in_flight = False
         self._active_work: _TranslationWork | None = None
@@ -643,14 +645,10 @@ class TranslationCoordinator:
         self.submit("final", text)
 
     def submit_stopping_final(self, text: str) -> None:
-        # Keep reading provider confirmations and EOF within the Stop deadline
-        # even when translations are temporarily slower than transcription.
-        if not self.stopping_finals and self._queue.final_space.is_set():
-            self.submit("final", text)
-            return
-        if len(self.stopping_finals) >= MAX_FINAL_BACKLOG:
-            raise TranslationBacklogFull("confirmed Stop backlog is full")
-        self.stopping_finals.append(text)
+        # Reserve one more window for confirmations while waiting for upstream EOF.
+        # One FIFO keeps receipt times and lets the worker consume every available item.
+        self._queue.final_limit = 2 * MAX_FINAL_BACKLOG
+        self.submit("final", text)
 
     def stop_previews(self) -> None:
         self._closing = True
