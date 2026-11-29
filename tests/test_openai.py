@@ -348,6 +348,23 @@ def test_realtime_disconnect_after_stop_with_unconfirmed_commit_is_visible():
     asyncio.run(scenario())
 
 
+def test_completed_item_reports_only_numeric_transcription_usage_once(monkeypatch):
+    session = OpenAIAudioSession(Socket(), DEFAULTS)
+    events = []
+    monkeypatch.setattr(
+        main.diagnostics, "event", lambda name, **fields: events.append((name, fields))
+    )
+    completed = {
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "id",
+        "transcript": "obsah",
+        "usage": {"type": "duration", "seconds": 1.5, "other": "obsah"},
+    }
+    assert list(session.events(completed)) == []
+    assert list(session.events(completed)) == []
+    assert events == [("transcription_usage", {"audio_ms": 1500})]
+
+
 def test_openai_only_deployment_uses_both_routes_and_keeps_keys_private(monkeypatch):
     monkeypatch.setattr(main, "CAPTION_PROVIDER", "openai")
     monkeypatch.setattr(main, "GEMINI_API_KEY", "")

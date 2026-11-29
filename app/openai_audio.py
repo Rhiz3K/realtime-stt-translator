@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
+from app import diagnostics
 from app.endpoint_settings import EndpointSettings
 from app.google_audio import (
     MAX_FINAL_BACKLOG,
@@ -178,7 +179,23 @@ class OpenAIAudioSession:
             final = event.get("transcript")
             if not isinstance(final, str) or len(final) > MAX_TRANSCRIPT_CHARS:
                 raise OpenAIUnavailable()
+            if item.final is not None:
+                return
             item.final = final.strip()
+            usage = event.get("usage")
+            if isinstance(usage, dict):
+                if usage.get("type") == "tokens":
+                    diagnostics.event(
+                        "transcription_usage",
+                        input_tokens=usage.get("input_tokens"),
+                        output_tokens=usage.get("output_tokens"),
+                    )
+                elif usage.get("type") == "duration":
+                    seconds = usage.get("seconds")
+                    if type(seconds) in {int, float} and 0 <= seconds <= 3600:
+                        diagnostics.event(
+                            "transcription_usage", audio_ms=round(1000 * seconds)
+                        )
         elif typ.endswith(".failed"):
             item.failed = True
         elif item.final is None:

@@ -274,6 +274,11 @@ Při Start se připraví společné instrukce pomocí `generate: false`. Náhled
 finaly používají odlišná `stream_id` a navazují na stejný přípravný požadavek.
 [Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
 
+Stejných osm česky namluvených vět ze sady FLEURS lze v Chromiu přehrát přes
+Google, OpenAI HTTP i OpenAI WebSocket. Měření zaznamená p50/p95 do prvního
+správného páru od začátku řeči a do finálního páru od konce řeči, podíl úspěchů
+v obou jazycích a dostupnou spotřebu na minutu audia. [Postup měření](benchmarks/README.md)
+
 ### Administrace endpointů
 
 Nastavte samostatné náhodné `ADMIN_PASSWORD` odlišné od `APP_PASSWORD` a restartujte aplikaci. Odkaz **Administrace** v horní liště otevře `/admin`. V přihlašovacím dialogu prohlížeče zadejte uživatele `admin` a heslo správce. V produkci používejte HTTPS. Administrace vyžaduje vlastní ověření i při vypnutém přihlašování do překladače.
@@ -281,6 +286,12 @@ Nastavte samostatné náhodné `ADMIN_PASSWORD` odlišné od `APP_PASSWORD` a re
 V detailu `/ws/transcript` lze nastavit maximální délku přepisu. Detail `/ws/audio` nabízí minimální, cílovou a maximální délku úseku. Časové limity průběžných a finálních překladů jsou společné pro oba endpointy. Nová relace načte uložené hodnoty při otevření. Běžící relace dokončí překlad s nastavením, se kterým začala.
 
 V Coolify připojte zapisovatelný trvalý svazek do `/app/data`, aby SQLite databáze přežila výměnu kontejneru při nasazení. První uložení vytvoří databázi. Dokud správce nic neuloží, aplikace používá výchozí hodnoty.
+
+Neplatná uložená hodnota zastaví otevírání nových relací a readiness vrátí
+503. V administraci otevřete uvedený endpoint, opravte označená pole a formulář
+uložte. Každé uložení kontroluje revizi a zachová hodnoty ostatních polí.
+Pokud nelze rozpoznat obsah celého záznamu, formulář výslovně nabídne obnovení
+výchozích hodnot. Při poškození samotného souboru SQLite obnovte svazek ze zálohy.
 
 ## WebSocket protokol
 
@@ -393,4 +404,5 @@ docker build .
 
 CI provádí audit runtime závislostí, pytest (včetně Node regresí nad skutečným
 prezentačním a audio skriptem s náhradami browser API), validaci Dockerfile a sestavení
-produkčního obrazu. Testy v CI používají náhrady externích API.
+produkčního obrazu. V Chromiu navíc kontroluje, že měření zaznamená dvojici
+titulků viditelnou při vykreslení stránky. Testy v CI používají náhrady externích API.

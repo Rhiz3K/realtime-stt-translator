@@ -118,6 +118,7 @@ _NUMBERS = _COUNTERS | {
     "input_tokens",
     "output_tokens",
     "cached_tokens",
+    "audio_ms",
 }
 _EVENTS = {
     "session_open",
@@ -138,6 +139,7 @@ _EVENTS = {
     "upstream_close_failed",
     "session_exception",
     "provider_usage",
+    "transcription_usage",
 }
 _current: ContextVar[SessionDiagnostics | None] = ContextVar(
     "diagnostics", default=None
