@@ -26,7 +26,7 @@ def test_live_config_is_fixed_clean_czech_transcription():
 
     assert [value.value for value in config.response_modalities] == ["TEXT"]
     assert config.input_audio_transcription.language_codes == ["cs-CZ"]
-    assert config.input_audio_transcription.mode.value == "SMART"
+    assert config.input_audio_transcription.mode.value == "VERBATIM"
     activity = config.realtime_input_config.automatic_activity_detection
     assert config.realtime_input_config.activity_handling.value == "NO_INTERRUPTION"
     assert activity.disabled is True
@@ -209,6 +209,52 @@ def test_empty_or_unrelated_google_message_is_ignored():
     assert google_audio.transcript_from_message(_message(interim="  ")) is None
 
 
+@pytest.mark.parametrize("reason", ["MAX_TOKENS", None])
+def test_nonterminal_google_output_cannot_be_committed_even_with_valid_json(reason):
+    async def scenario():
+        class Models:
+            async def generate_content(self, **_):
+                return SimpleNamespace(
+                    parsed={"en": "A", "ru": "А"},
+                    candidates=[SimpleNamespace(finish_reason=reason)],
+                )
+
+        translator = google_audio.GeminiPairTranslator(SimpleNamespace(models=Models()))
+        with pytest.raises(google_audio.TranslationFailure):
+            await translator.translate("A", "final")
+
+    asyncio.run(scenario())
+
+
+def test_final_and_withdrawal_do_not_cancel_in_progress_browser_write():
+    async def scenario():
+        sending, release = asyncio.Event(), asyncio.Event()
+        history = []
+
+        class Translator:
+            async def translate(self, text, kind):
+                return {"en": text, "ru": text}
+
+        async def emit(message):
+            if message["type"] == "interim":
+                sending.set()
+                await release.wait()
+            history.append(message["type"])
+
+        actor = google_audio.TranslationCoordinator(Translator(), emit)
+        worker = asyncio.create_task(actor.run())
+        actor.submit("interim", "A")
+        await sending.wait()
+        actor.clear_interim()
+        actor.submit("final", "B")
+        actor.close()
+        release.set()
+        await asyncio.wait_for(worker, 1)
+        assert history == ["interim", "final"]
+
+    asyncio.run(scenario())
+
+
 class _Models:
     def __init__(self, responses):
         self.responses = list(responses)
@@ -219,6 +265,8 @@ class _Models:
         value = self.responses.pop(0)
         if isinstance(value, BaseException):
             raise value
+        if not hasattr(value, "candidates"):
+            value.candidates = [SimpleNamespace(finish_reason="STOP")]
         return value
 
 
@@ -563,6 +611,77 @@ def test_interim_failure_is_reported_without_retry_and_next_final_survives(monke
         {"type": "final", "en": "Final", "ru": "Финал"},
     ]
     assert len(models.calls) == 2
+
+
+def test_confirmed_successors_follow_live_and_stop_finals_in_one_bounded_fifo(monkeypatch):
+    monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
+
+    async def scenario():
+        delivered = []
+
+        class Translator:
+            async def translate(self, text, kind):
+                return {"en": text, "ru": text}
+
+        async def emit(pair):
+            delivered.append(pair["en"])
+
+        actor = google_audio.TranslationCoordinator(Translator(), emit)
+        actor.submit("final", "první")
+        actor.submit_stopping_final("druhá")
+        actor.stop_previews()
+        actor.accept_confirmed_tail(("třetí",))
+        with pytest.raises(google_audio.TranslationBacklogFull):
+            actor.accept_confirmed_tail(("navíc",))
+        actor.close()
+        await actor.run()
+        assert delivered == ["první", "druhá", "třetí"]
+
+    asyncio.run(scenario())
+
+
+def test_stop_capacity_drains_before_eof_and_measures_the_wait_from_receipt(monkeypatch):
+    monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
+    clock = [10.0]
+    monkeypatch.setattr(google_audio, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def scenario():
+        captions, queue_ms = [], []
+        second_published = asyncio.Event()
+
+        class Translator:
+            async def translate(self, text, kind):
+                return {"en": text, "ru": text}
+
+        async def emit(pair):
+            captions.append(pair["en"])
+            if len(captions) == 2:
+                second_published.set()
+
+        async def report(event):
+            if event["stage"] == "translated":
+                queue_ms.append(event["queue_ms"])
+
+        actor = google_audio.TranslationCoordinator(Translator(), emit, report)
+        actor.submit("final", "první")
+        with pytest.raises(google_audio.TranslationBacklogFull):
+            actor.submit("final", "před zastavením")
+        actor.submit_stopping_final("druhá")
+        with pytest.raises(google_audio.TranslationBacklogFull):
+            actor.submit_stopping_final("přeplněná fronta")
+        clock[0] += 0.275
+        worker = asyncio.create_task(actor.run())
+        try:
+            await asyncio.wait_for(second_published.wait(), 1)
+            actor.submit_stopping_final("znovu")
+            actor.submit_stopping_final("znovu")
+        finally:
+            actor.close()
+            await worker
+        assert captions == ["první", "druhá", "znovu", "znovu"]
+        assert queue_ms == [275, 275, 0, 0]
+
+    asyncio.run(scenario())
 
 
 def test_telemetry_measures_provider_time_not_browser_send_time(monkeypatch):

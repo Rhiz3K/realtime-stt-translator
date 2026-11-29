@@ -1,0 +1,3 @@
+# Benchmark-only dependency (never added to production requirements.txt).
+# Install alongside root requirements: pip install -r benchmarks/requirements.txt
+playwright==1.65.2

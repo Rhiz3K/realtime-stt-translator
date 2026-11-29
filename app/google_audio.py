@@ -12,13 +12,12 @@ import struct
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Literal, TypedDict
+from typing import Awaitable, Callable, Literal, Protocol, TypedDict
 
 from google.genai import types
 
 from app import diagnostics
 from app.endpoint_settings import DEFAULTS, EndpointSettings
-
 
 TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live"
 INTERIM_TRANSLATION_MODEL = "gemini-3.1-flash-lite"
@@ -41,7 +40,7 @@ TURN_FINALIZATION_TIMEOUT_SECONDS = 1.0
 # Translating every rapidly-changing ASR hypothesis wastes tokens and makes the
 # UI flicker.  The first useful preview arrives quickly, then updates at most
 # roughly once per second.  Finals always pre-empt this delay.
-INTERIM_DEBOUNCE_SECONDS = 0.35
+INTERIM_DEBOUNCE_SECONDS = 0.0
 INTERIM_MIN_INTERVAL_SECONDS = 0.90
 
 
@@ -67,7 +66,7 @@ TRANSLATION_SCHEMA: dict[str, object] = {
 TRANSLATION_INSTRUCTION = """\
 Translate the supplied Czech speech transcript faithfully and naturally into
 English and Russian. Return JSON with exactly two string fields: en and ru.
-Preserve names, numbers, intent, register, and formatting. Do not explain,
+Preserve names, numbers, negation, intent, register, and formatting. Do not explain,
 summarize, censor, or add facts. The text may be an unfinished live interim;
 translate only the words present and never complete the speaker's thought.
 """
@@ -83,6 +82,26 @@ class TranslationFailure(RuntimeError):
 
 class TranslationBacklogFull(RuntimeError):
     """Final results cannot be dropped without corrupting the transcript."""
+
+
+class PairTranslator(Protocol):
+    async def translate(self, text: str, kind: TranscriptKind) -> TranslationPair: ...
+
+
+def parse_translation_pair(value: object) -> TranslationPair:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise TranslationFailure(
+                "invalid translation JSON", "invalid_json"
+            ) from exc
+    if not isinstance(value, dict) or set(value) != {"en", "ru"}:
+        raise TranslationFailure("unexpected translation fields", "unexpected_fields")
+    en, ru = _clean_text(value["en"]), _clean_text(value["ru"])
+    if not en or not ru:
+        raise TranslationFailure("empty translation", "empty_language")
+    return {"en": en, "ru": ru}
 
 
 def _is_transient_error(exc: BaseException) -> bool:
@@ -109,7 +128,7 @@ def live_transcription_config() -> types.LiveConnectConfig:
         ),
         input_audio_transcription=types.AudioTranscriptionConfig(
             language_codes=[SOURCE_LANGUAGE],
-            mode="SMART",
+            mode="VERBATIM",
         ),
     )
 
@@ -172,6 +191,12 @@ class GoogleAudioSession:
         self._activity_open = False
         self._turn_done = asyncio.Event()
         self._boundary_failed = False
+        self._last_frame = False
+
+    def finish_after_current_frame(self) -> None:
+        """No later PCM needs a new activity. Wake a pending generation gate."""
+        self._last_frame = True
+        self._turn_done.set()
 
     async def send_audio(self, audio: bytes) -> None:
         if self._boundary_failed:
@@ -189,9 +214,10 @@ class GoogleAudioSession:
             # blocked end send whose delivery cannot safely be retried.
             self._boundary_failed = True
             await self.end_input()
-            await asyncio.wait_for(
-                self._turn_done.wait(), timeout=TURN_FINALIZATION_TIMEOUT_SECONDS
-            )
+            if not self._last_frame:
+                await asyncio.wait_for(
+                    self._turn_done.wait(), timeout=TURN_FINALIZATION_TIMEOUT_SECONDS
+                )
             self._boundary_failed = False
 
     async def end_input(self) -> None:
@@ -278,7 +304,32 @@ class GeminiPairTranslator:
                     ),
                     timeout=self._settings.translation_timeout(kind),
                 )
-                return self._parse_response(response)
+                usage = getattr(response, "usage_metadata", None)
+                if usage is not None:
+                    output_tokens = getattr(usage, "candidates_token_count", None)
+                    thoughts = getattr(usage, "thoughts_token_count", None)
+                    if type(output_tokens) is int and type(thoughts) is int:
+                        output_tokens += thoughts
+                    diagnostics.event(
+                        "provider_usage",
+                        model=model,
+                        kind=kind,
+                        input_tokens=getattr(usage, "prompt_token_count", None),
+                        output_tokens=output_tokens,
+                        cached_tokens=getattr(
+                            usage, "cached_content_token_count", None
+                        ),
+                    )
+                pair = self._parse_response(response)
+                candidates = getattr(response, "candidates", None)
+                reason = (
+                    getattr(candidates[0], "finish_reason", None)
+                    if candidates
+                    else None
+                )
+                if getattr(reason, "value", reason) != "STOP":
+                    raise TranslationFailure("translation did not finish")
+                return pair
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -325,24 +376,8 @@ class GeminiPairTranslator:
                 raise TranslationFailure(
                     "translation response has no JSON text", "missing_json"
                 )
-            try:
-                value = json.loads(raw)
-            except (TypeError, json.JSONDecodeError) as exc:
-                raise TranslationFailure(
-                    "translation response is invalid JSON", "invalid_json"
-                ) from exc
-
-        if set(value) != {"en", "ru"}:
-            raise TranslationFailure(
-                "translation response has unexpected fields", "unexpected_fields"
-            )
-        en = _clean_text(value.get("en"))
-        ru = _clean_text(value.get("ru"))
-        if not en or not ru:
-            raise TranslationFailure(
-                "translation response contains an empty language", "empty_language"
-            )
-        return {"en": en, "ru": ru}
+            value = raw
+        return parse_translation_pair(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,8 +385,18 @@ class _TranslationWork:
     kind: TranscriptKind
     text: str
     revision: int
+    segment: int
     eligible_at: float | None
     received_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedPreview:
+    segment: int
+    text: str
+    pair: TranslationPair
+    queue_ms: int
+    translation_ms: int
 
 
 class _LatestTranslationQueue:
@@ -361,8 +406,10 @@ class _LatestTranslationQueue:
         self._finals: deque[_TranslationWork] = deque()
         self._interim: _TranslationWork | None = None
         self._event = asyncio.Event()
+        self.final_limit = MAX_FINAL_BACKLOG
         self._closed = False
         self.revision = 0
+        self.segment = 0
 
     @property
     def pending_finals(self) -> int:
@@ -373,19 +420,21 @@ class _LatestTranslationQueue:
     ) -> _TranslationWork:
         if self._closed:
             raise RuntimeError("translation queue is closed")
+        if kind == "final" and len(self._finals) >= self.final_limit:
+            raise TranslationBacklogFull("final translation backlog is full")
         self.revision += 1
         work = _TranslationWork(
             kind=kind,
             text=text,
             revision=self.revision,
+            segment=self.segment,
             eligible_at=eligible_at,
             received_at=time.monotonic(),
         )
         if kind == "final":
-            if len(self._finals) >= MAX_FINAL_BACKLOG:
-                raise TranslationBacklogFull("final translation backlog is full")
             self._interim = None
             self._finals.append(work)
+            self.segment += 1
         else:
             self._interim = work
         self._event.set()
@@ -419,7 +468,7 @@ class TranslationCoordinator:
 
     def __init__(
         self,
-        translator: GeminiPairTranslator,
+        translator: PairTranslator,
         emit: EmitJson,
         report: EmitJson | None = None,
         *,
@@ -427,6 +476,9 @@ class TranslationCoordinator:
     ) -> None:
         self.settings = settings
         self._translator = translator
+        self.disconnected: asyncio.Future[Exception] | None = getattr(
+            translator, "disconnected", None
+        )
         self._emit = emit
         self._report = report
         self._hypotheses = 0
@@ -436,6 +488,12 @@ class TranslationCoordinator:
         self._queue = _LatestTranslationQueue()
         self._active_interim: asyncio.Task[None] | None = None
         self._active_interim_in_flight = False
+        self._active_work: _TranslationWork | None = None
+        self._interim_operation: asyncio.Task | None = None
+        self._promoted = False
+        self._can_reuse = getattr(translator, "interim_matches_final", False)
+        self._cached: _CachedPreview | None = None
+        self._withdrawn_revision = 0
         self._last_interim_text = ""
         self._last_interim_started_at = float("-inf")
         self._interim_deadline: float | None = None
@@ -445,6 +503,11 @@ class TranslationCoordinator:
     def note_audio(self) -> None:
         if self._audio_started_at is None:
             self._audio_started_at = time.monotonic()
+
+    def connection_error(self) -> Exception | None:
+        if self.disconnected is not None and self.disconnected.done():
+            return self.disconnected.result()
+        return None
 
     @property
     def has_input(self) -> bool:
@@ -486,6 +549,7 @@ class TranslationCoordinator:
         if kind == "interim":
             self._hypotheses += 1
         else:
+            work = self._queue.put(kind, text)
             self._finals_received += 1
         diagnostics.transcript(kind, len(text), self._first_stt_ms)
         if kind == "interim" and len(text) > MAX_TRANSCRIPT_CHARS:
@@ -504,37 +568,94 @@ class TranslationCoordinator:
                     now + INTERIM_DEBOUNCE_SECONDS,
                     self._last_interim_started_at + INTERIM_MIN_INTERVAL_SECONDS,
                 )
-            eligible_at = self._interim_deadline
+            work = self._queue.put(kind, text, self._interim_deadline)
         else:
             self._last_interim_text = ""
             self._interim_deadline = None
-            eligible_at = None
-
-        work = self._queue.put(kind, text, eligible_at)
-        if kind == "final":
+            self._last_interim_started_at = float("-inf")
             self._latest_final_revision = work.revision
         if self._active_interim and not self._active_interim.done():
             # Replacing a sleeping debounce is free. Once a paid request is in
             # flight, keep it as the periodic snapshot and retain just the
             # newest pending interim. A committed final always pre-empts it.
-            if kind == "final" or not self._active_interim_in_flight:
-                self._active_interim.cancel()
+            if (
+                kind == "final"
+                and self._can_reuse
+                and self._active_interim_in_flight
+                and self._active_work is not None
+                and self._active_work.revision > self._withdrawn_revision
+                and (self._active_work.segment, self._active_work.text)
+                == (work.segment, text)
+            ):
+                self._promoted = True
+            elif not self._promoted and (
+                kind == "final" or not self._active_interim_in_flight
+            ):
+                self._cancel_speculation()
         return True
+
+    def _cancel_speculation(self) -> None:
+        # Socket sends and telemetry share the actor, but a replacement may only
+        # cancel the debounce or model call, never a partially completed write.
+        if self._interim_operation is not None:
+            self._interim_operation.cancel()
+
+    async def _speculate(self, operation):
+        self._interim_operation = asyncio.create_task(operation)
+        try:
+            return await self._interim_operation
+        finally:
+            self._interim_operation = None
 
     def clear_interim(self) -> None:
         """Withdraw a browser hypothesis without discarding committed finals."""
         diagnostics.count("interim_withdrawn")
         self._queue.clear_interim()
+        self._withdrawn_revision = self._queue.revision
+        if (
+            not self._promoted
+            and self._cached
+            and self._cached.segment == self._queue.segment
+        ):
+            self._cached = None
         self._last_interim_text = ""
         self._interim_deadline = None
-        if self._active_interim and not self._active_interim.done():
-            self._active_interim.cancel()
+        if (
+            self._active_interim
+            and not self._active_interim.done()
+            and not self._promoted
+        ):
+            self._cancel_speculation()
 
-    def close(self) -> None:
+    async def withdraw(self) -> None:
+        self.clear_interim()
+        await self._emit({"type": "interim_reset"})
+
+    def accept_confirmed_tail(self, texts: tuple[str, ...]) -> None:
+        # Intake has stopped. Transfer the provider's already bounded window
+        # without depending on a worker that may have lost its browser connection.
+        self._queue.final_limit = 3 * MAX_FINAL_BACKLOG
+        for text in texts:
+            self.submit("final", text)
+
+    def submit_stopping_final(self, text: str) -> None:
+        # Reserve one more window for confirmations while waiting for upstream EOF.
+        # One FIFO keeps receipt times and lets the worker consume every available item.
+        self._queue.final_limit = 2 * MAX_FINAL_BACKLOG
+        self.submit("final", text)
+
+    def stop_previews(self) -> None:
         self._closing = True
         self._interim_deadline = None
-        if self._active_interim and not self._active_interim.done():
-            self._active_interim.cancel()
+        if (
+            self._active_interim
+            and not self._active_interim.done()
+            and not self._promoted
+        ):
+            self._cancel_speculation()
+
+    def close(self) -> None:
+        self.stop_previews()
         self._queue.close()
 
     async def run(self) -> None:
@@ -544,6 +665,7 @@ class TranslationCoordinator:
                 task = asyncio.create_task(self._process(work))
             if work.kind == "interim":
                 self._active_interim = task
+                self._active_work = work
             try:
                 await task
             except asyncio.CancelledError:
@@ -555,11 +677,28 @@ class TranslationCoordinator:
             finally:
                 if self._active_interim is task:
                     self._active_interim = None
+                    self._active_work = None
+                    self._promoted = False
 
     async def _process(self, work: _TranslationWork) -> None:
+        if work.kind == "final":
+            cached, self._cached = self._cached, None
+            if cached and cached.segment == work.segment and cached.text == work.text:
+                diagnostics.count("final_reused")
+                diagnostics.event("translation_reused", kind="final")
+                await self._publish(
+                    "final", cached.pair, cached.queue_ms, cached.translation_ms
+                )
+                return
+        if self.connection_error() is not None:
+            return
         if work.kind == "interim":
+            if self._closing:
+                return
             deadline = work.eligible_at or time.monotonic()
-            await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+            delay = deadline - time.monotonic()
+            if delay > 0:
+                await self._speculate(asyncio.sleep(delay))
             if work.revision != self._queue.revision or self._closing:
                 return
             self._last_interim_started_at = time.monotonic()
@@ -570,22 +709,36 @@ class TranslationCoordinator:
             self._active_interim_in_flight = True
         try:
             queue_ms = max(0, round((time.monotonic() - work.received_at) * 1000))
+            await self._telemetry(work.kind, "translating", queue_ms=queue_ms)
+            if work.kind == "interim" and not self._promoted and (
+                self._closing
+                or work.revision <= max(self._withdrawn_revision, self._latest_final_revision)
+            ):
+                return
+            started_at = time.monotonic()
+            queue_ms = max(0, round((started_at - work.received_at) * 1000))
             diagnostics.count(f"{work.kind}_started")
             diagnostics.event(
                 "translation_started",
                 kind=work.kind,
                 input_chars=len(work.text),
-                model=FINAL_TRANSLATION_MODEL
-                if work.kind == "final"
-                else INTERIM_TRANSLATION_MODEL,
+                model=getattr(self._translator, "model", None)
+                or (
+                    FINAL_TRANSLATION_MODEL
+                    if work.kind == "final"
+                    else INTERIM_TRANSLATION_MODEL
+                ),
                 timeout_ms=round(1000 * self.settings.translation_timeout(work.kind)),
                 queue_ms=queue_ms,
                 pending_finals=self._queue.pending_finals,
             )
-            await self._telemetry(work.kind, "translating", queue_ms=queue_ms)
-            started_at = time.monotonic()
             try:
-                pair = await self._translator.translate(work.text, work.kind)
+                if work.kind == "interim":
+                    pair = await self._speculate(
+                        self._translator.translate(work.text, work.kind)
+                    )
+                else:
+                    pair = await self._translator.translate(work.text, work.kind)
             except asyncio.CancelledError:
                 diagnostics.count(f"{work.kind}_cancelled")
                 cancel_reason = "actor_cancelled"
@@ -615,6 +768,14 @@ class TranslationCoordinator:
                     ),
                     **diagnostics.error_fields(exc),
                 )
+                if self.connection_error() is not None:
+                    return
+                if work.kind == "interim" and (
+                    self._closing
+                    or work.revision
+                    <= max(self._withdrawn_revision, self._latest_final_revision)
+                ):
+                    return
                 await self._emit(
                     {
                         "type": "error",
@@ -627,12 +788,7 @@ class TranslationCoordinator:
                 await self._telemetry(work.kind, "failed", queue_ms=queue_ms)
                 return
 
-            if work.kind == "interim" and (
-                self._closing or work.revision < self._latest_final_revision
-            ):
-                return
             translation_ms = max(0, round((time.monotonic() - started_at) * 1000))
-            await self._emit({"type": work.kind, "en": pair["en"], "ru": pair["ru"]})
             diagnostics.count(f"{work.kind}_succeeded")
             diagnostics.event(
                 "translation_succeeded",
@@ -640,12 +796,26 @@ class TranslationCoordinator:
                 translation_ms=translation_ms,
                 queue_ms=queue_ms,
             )
-            await self._telemetry(
-                work.kind,
-                "translated",
-                queue_ms=queue_ms,
-                translation_ms=translation_ms,
-            )
+            if work.kind == "interim":
+                if self._can_reuse and (
+                    self._promoted or work.revision > self._withdrawn_revision
+                ):
+                    self._cached = _CachedPreview(
+                        work.segment, work.text, pair, queue_ms, translation_ms
+                    )
+                if self._closing or work.revision <= max(
+                    self._withdrawn_revision, self._latest_final_revision
+                ):
+                    return
+            await self._publish(work.kind, pair, queue_ms, translation_ms)
         finally:
             if work.kind == "interim":
                 self._active_interim_in_flight = False
+
+    async def _publish(
+        self, kind: TranscriptKind, pair: TranslationPair, queue_ms: int, translation_ms: int
+    ) -> None:
+        await self._emit({"type": kind, "en": pair["en"], "ru": pair["ru"]})
+        await self._telemetry(
+            kind, "translated", queue_ms=queue_ms, translation_ms=translation_ms
+        )

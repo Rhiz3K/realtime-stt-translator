@@ -148,6 +148,25 @@ def test_http_failures_log_attempts_status_and_retry_without_response_body(
     assert PRIVATE not in caplog.text
 
 
+@pytest.mark.parametrize(("thoughts", "output"), [(13, 30), (None, 17)])
+def test_google_usage_includes_reported_thinking_tokens(caplog, thoughts, output):
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+
+    async def generate_content(**kwargs):
+        return SimpleNamespace(
+            parsed={"en": "hello", "ru": "привет"},
+            candidates=[SimpleNamespace(finish_reason="STOP")],
+            usage_metadata=SimpleNamespace(candidates_token_count=17, thoughts_token_count=thoughts),
+        )
+
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    with diagnostics.session("google_audio"):
+        asyncio.run(google_audio.GeminiPairTranslator(client).translate("ahoj", "final"))
+    reported = [record for record in records(caplog) if record["event"] == "provider_usage"]
+    assert len(reported) == 1
+    assert reported[0]["output_tokens"] == output
+
+
 @pytest.mark.parametrize("failure", ["timeout", "invalid_json", "empty_language"])
 def test_timeout_and_invalid_pair_are_distinguishable_without_logging_content(
     caplog, failure

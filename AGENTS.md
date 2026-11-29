@@ -25,22 +25,29 @@ This branch is intentionally a single-purpose FastAPI application:
 browser microphone
   -> Web Speech (cs-CZ, continuous, interimResults)
   -> /ws/transcript (interim/final Czech text, never PCM)
-  -> one structured Flash-Lite request per selected transcript
+  -> one structured Gemini or OpenAI request per selected transcript
   -> atomic {type, en, ru} interim/final message
 
 automatic fallback only when Web Speech is missing or fails:
-  microphone -> /ws/audio -> Google gemini-3.5-transcribe-live -> same translator
+  microphone -> /ws/audio -> deployment's transcription provider -> same translator
 ```
 
-Web Speech is the user-requested primary STT; Google audio is the automatic
-backup. No engine selector, local model, alternate translation provider, typed
-text input, language selector or user-tunable buffering. Do not add
+Web Speech is the primary STT. The server selects Google (default) or OpenAI for
+text translation and backup audio. Keep provider selection out of the browser.
+Preserve the microphone-only UI, fixed language pair and bounded buffers. Do not add
 configuration messages to either WebSocket protocol.
+
+## Issues and pull requests
+
+Write GitHub issue and pull request titles and descriptions in English, including
+checklists and test results. Preserve the original wording of quoted UI text,
+error messages and speech samples when it matters to the report.
 
 ## Layout
 
 - `app/main.py`: auth, security headers, health and protected audio/transcript WS.
 - `app/google_audio.py`: fixed Google models and cost-aware actor.
+- `app/openai_audio.py` and `app/openai_translation.py`: OpenAI Realtime turns and Responses transports.
 - `app/admin.py`, `app/endpoint_settings.py`: administrator endpoint catalog and persisted session settings.
 - `app/diagnostics.py`: allowlisted, content-free server session/request logs.
 - `app/static/pcm-worklet.js`: fixed 100 ms PCM16 capture/resampling.
@@ -70,13 +77,14 @@ Keep edits local; if available, `ruff check .` and `ruff format .` are suitable.
 
 ## Invariants
 
-- The Google API key stays server-side.
-- Web Speech must never open Google Live STT or send PCM to the server. Local
+- Provider keys stay server-side.
+- Web Speech must never open a backup STT service or send PCM to the server. Local
   PCM is only for the microphone meter, captured duration and stalled-STT check.
-- Start Google automatically if the browser API is absent. On a service failure,
+- Start the configured backup automatically if the browser API is absent. On a service failure,
   stop Web Speech, warn about a possible gap, drain accepted finals, then open
   the backup. Stop can cancel the switch. Never run both STT paths together.
-  Do not switch on permission denial or translation/backend failure. Pass the
+  Permission denial and browser cancellation (`aborted`) require a new Start.
+  Translation errors alone must not start backup capture. Pass the
   already-authorized audio track to recognition.start(); capture errors within
   Web Speech may use the backup, but getUserMedia denial never may.
 - Process Web Speech resultIndex/final indices once per recognition run;
@@ -92,7 +100,8 @@ Keep edits local; if available, `ruff check .` and `ruff format .` are suitable.
   a time.
 - Keep at most one in-flight interim snapshot and one newest pending interim;
   coalesce any other hypotheses. Finals are FIFO, must not be dropped, and
-  immediately cancel speculative interim work.
+  preempt speculative interim work. An identical in-flight or completed OpenAI
+  translation may satisfy the final in the same segment.
 - Interim translation has no retry. Final translation retries once only for a
   timeout (including HTTP 408), 429, or 5xx response.
 - Google SDK `AsyncSession.receive()` ends at each `turn_complete`; call it
@@ -145,9 +154,10 @@ Keep edits local; if available, `ruff check .` and `ruff format .` are suitable.
 ## Fixed model choices
 
 - Primary STT: browser Web Speech, `cs-CZ`, continuous and interim enabled.
-- Backup STT: `gemini-3.5-transcribe-live`, `cs-CZ`, `SMART`.
+- Backup STT: `gemini-3.5-transcribe-live`, `cs-CZ`, `VERBATIM`.
 - Interim: `gemini-3.1-flash-lite`, minimal thinking.
 - Final: `gemini-3.5-flash-lite`, minimal thinking.
+- OpenAI deployments use `gpt-live-transcribe` (Czech, 24 kHz, low delay) and `gpt-6-luna` Fast for both translation kinds.
 - Audio: signed little-endian PCM16, mono, 16 kHz, 100 ms frames.
 
 These constants deliberately live in code rather than environment variables.

@@ -1,0 +1,360 @@
+{
+  "schema_version": 1,
+  "dataset": {
+    "name": "google/fleurs",
+    "config": "cs_cz",
+    "split": "test+train",
+    "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+    "audio_archive_path": "data/cs_cz/audio/test.tar.gz",
+    "audio_archive_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/audio/test.tar.gz",
+    "audio_archive_sha256": "52c6278419ec578089c19183185d082b3759029adda5538c279cf06a7e460bc1",
+    "metadata_tsv_path": "data/cs_cz/test.tsv",
+    "metadata_tsv_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/test.tsv",
+    "metadata_tsv_git_oid": "ea0c0931369913bdf9384a5a1a0392628391cdbe",
+    "splits": {
+      "test": {
+        "audio_archive_path": "data/cs_cz/audio/test.tar.gz",
+        "audio_archive_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/audio/test.tar.gz",
+        "audio_archive_sha256": "52c6278419ec578089c19183185d082b3759029adda5538c279cf06a7e460bc1",
+        "metadata_tsv_path": "data/cs_cz/test.tsv",
+        "metadata_tsv_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/test.tsv",
+        "metadata_tsv_git_oid": "ea0c0931369913bdf9384a5a1a0392628391cdbe"
+      },
+      "train": {
+        "audio_archive_path": "data/cs_cz/audio/train.tar.gz",
+        "audio_archive_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/audio/train.tar.gz",
+        "audio_archive_sha256": "a08b3ac6ff7bf7f6cd5a71c6b7fb760ee06df58ab2824be21402129ee52f9ff2",
+        "metadata_tsv_path": "data/cs_cz/train.tsv",
+        "metadata_tsv_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/train.tsv",
+        "metadata_tsv_git_oid": "598bc420fd3f40560479a76556ed00aa8be46469"
+      }
+    },
+    "coverage_notes": "Official google/fleurs cs_cz/test (723 clips) and cs_cz/dev (305 clips) contain only MALE speakers and zero WAV files under 3.0s total duration; cs_cz/train (2,811 clips, 1,886 FEMALE) also has zero WAV files under 3.0s total duration (shortest WAV: 3.36s male, 3.48s female). Clip 819 (train, FEMALE) provides 2.60s active speech (<3.0s) in a 4.32s WAV, and clip 431 (train, FEMALE) provides 14.94s (>12s) multi-sentence speech triggering 3 AudioSegmenter boundaries.",
+    "license": "CC-BY-4.0",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "citation": "Conneau, A., Ma, M., Khanuja, S., Zhang, Y., Axelrod, V., Dalmia, S., Riesa, J., Rivera, C., & Bapna, A. (2022). FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech. IEEE Spoken Language Technology Workshop (SLT 2022), arXiv:2205.12446."
+  },
+  "speech_bounds_method": "Adaptive DC-removed 20ms RMS envelope (noise_floor=p15, threshold=max(3*noise_floor, noise_floor+0.10*(p95-noise_floor), 0.004), 3 consecutive frames = 60ms hysteresis).",
+  "clips": [
+    {
+      "id": "1827",
+      "split": "test",
+      "file": "10052415980208464164.wav",
+      "bytes": 468538,
+      "sha256": "7d0e944df690000b3db0b034e87a28739211de69e63f2e7d31bebab8aa7686e2",
+      "duration_s": 7.32,
+      "speech_onset_s": 0.58,
+      "speech_end_s": 6.76,
+      "speaker_gender": "MALE",
+      "tags": ["numbers", "units", "contrast"],
+      "source_cs": "Kůra je silná přibližně 70 km na přivrácené straně a okolo 100 km na odvrácené straně.",
+      "reference_en": "The crust is approximately 70 km thick on the near side and around 100 km on the far side.",
+      "reference_ru": "Кора имеет толщину примерно 70 км на видимой стороне и около 100 км на обратной стороне.",
+      "rubric": {
+        "first_en": [
+          {"name": "crust", "pattern": "\\bcrust\\b"},
+          {"name": "thickness_or_70", "pattern": "\\b(thick|thickness|strong|approx\\w*|about|around|70|seventy)\\b"}
+        ],
+        "first_ru": [
+          {"name": "crust", "pattern": "\\bкор(?:[аыеу]|ой|ою)\\b"},
+          {"name": "thickness_or_70", "pattern": "(толст|толщин|сильн|приблиз|примерн|около|70|семьдесят|семидесят)"}
+        ],
+        "final_en": [
+          {"name": "crust", "pattern": "\\bcrust\\b"},
+          {"name": "num_70", "pattern": "\\b(70|seventy)\\b"},
+          {"name": "unit_km", "pattern": "\\b(km|kilomet(?:er|re)s?)\\b"},
+          {"name": "near_side", "pattern": "\\b(near|facing|front|visible|closer|earth[- ]facing)\\b"},
+          {"name": "num_100", "pattern": "\\b(100|hundred)\\b"},
+          {"name": "far_side", "pattern": "\\b(far|opposite|back|reverse|away|other|distant|dark)\\b"}
+        ],
+        "final_ru": [
+          {"name": "crust", "pattern": "\\bкор(?:[аыеу]|ой|ою)\\b"},
+          {"name": "num_70", "pattern": "(\\b70\\b|семьдесят|семидесят)"},
+          {"name": "unit_km", "pattern": "(км\\b|километр)"},
+          {"name": "near_side", "pattern": "(ближн|видим|обращенн|лицев|передн|повернут)"},
+          {"name": "num_100", "pattern": "(\\b100\\b|\\bст[ао]\\b)"},
+          {"name": "far_side", "pattern": "(обратн|дальн|противоположн|тыльн|задн|отвернут|невидим)"}
+        ]
+      }
+    },
+    {
+      "id": "1945",
+      "split": "test",
+      "file": "10153555532427856084.wav",
+      "bytes": 422458,
+      "sha256": "b99fea3488c1cbca207c14208869f036d6ac6d29150e1fec65338abc3f217bab",
+      "duration_s": 6.6,
+      "speech_onset_s": 0.88,
+      "speech_end_s": 5.46,
+      "speaker_gender": "MALE",
+      "tags": ["proper_nouns", "superlative"],
+      "source_cs": "Casablanca je jedním z nejméně zajímavých míst k nakupování v celém Maroku.",
+      "reference_en": "Casablanca is one of the least interesting places to shop in all of Morocco.",
+      "reference_ru": "Касабланка — одно из наименее интересных мест для покупок во всем Марокко.",
+      "rubric": {
+        "first_en": [
+          {"name": "casablanca", "pattern": "\\bcasablanc\\w*\\b"},
+          {"name": "opening_predicate", "pattern": "\\b(one|least|less|uninteresting|interesting|places?)\\b"}
+        ],
+        "first_ru": [
+          {"name": "casablanca", "pattern": "касабланк"},
+          {"name": "opening_predicate", "pattern": "(одн|наименее|менее|интересн|неинтересн|мест)"}
+        ],
+        "final_en": [
+          {"name": "casablanca", "pattern": "\\bcasablanc\\w*\\b"},
+          {"name": "least_polarity", "pattern": "\\b(least|less|uninteresting|not\\s+(?:very\\s+)?interesting)\\b"},
+          {"name": "place", "pattern": "\\b(places?|spots?|destinations?|cities|locations?)\\b"},
+          {"name": "shopping", "pattern": "\\b(shop(?:ping)?|buy(?:ing)?|purchas\\w*)\\b"},
+          {"name": "morocco", "pattern": "\\bmorocc\\w*\\b"}
+        ],
+        "final_ru": [
+          {"name": "casablanca", "pattern": "касабланк"},
+          {"name": "least_polarity", "pattern": "(наименее|менее\\s+всего|самых\\s+неинтересн|малоинтересн|неинтересн)"},
+          {"name": "place", "pattern": "(мест[аоеу]?|точк|город)"},
+          {"name": "shopping", "pattern": "(покуп|шоп+инг|магазин|приобрет)"},
+          {"name": "morocco", "pattern": "марокк"}
+        ]
+      }
+    },
+    {
+      "id": "1697",
+      "split": "test",
+      "file": "10221097231757001300.wav",
+      "bytes": 441658,
+      "sha256": "a5e1efba3a3f54cb76a5d86ad8560c933f9c125342e43083f1a7bd955d351037",
+      "duration_s": 6.9,
+      "speech_onset_s": 0.78,
+      "speech_end_s": 6.38,
+      "speaker_gender": "MALE",
+      "tags": ["negation", "proper_nouns"],
+      "source_cs": "Nemohl si vzít lék potřebný pro překonání bolesti, jelikož léčiva jsou na Hrách zakázána.",
+      "reference_en": "He could not take the medicine needed to overcome the pain, as medications are banned at the Games.",
+      "reference_ru": "Он не мог принять лекарство, необходимое для преодоления боли, поскольку препараты запрещены на Играх.",
+      "rubric": {
+        "first_en": [
+          {"name": "negation", "pattern": "\\b(couldn't|could\\s+not|unable|cannot|can't|was\\s+not\\s+able|wasn't\\s+able|not\\s+able|failed\\s+to)\\b"},
+          {"name": "take_or_medicine", "pattern": "\\b(take|medic(?:ine|ation)s?|drugs?|remed(?:y|ies)|pills?)\\b"}
+        ],
+        "first_ru": [
+          {"name": "negation", "pattern": "\\bне\\s+(мог|смог|удалось|был\\s+в\\s+состоянии|имел\\s+возможност)"},
+          {"name": "take_or_medicine", "pattern": "(взять|принять|принимать|лекарств|препарат|медикамент|средств)"}
+        ],
+        "final_en": [
+          {"name": "negation", "pattern": "\\b(couldn't|could\\s+not|unable|cannot|can't|was\\s+not\\s+able|wasn't\\s+able|not\\s+able|failed\\s+to)\\b"},
+          {"name": "medicine", "pattern": "\\b(medic(?:ine|ation)s?|drugs?|pharmaceuticals?|remed(?:y|ies))\\b"},
+          {"name": "pain", "pattern": "\\b(pain|ache|suffering)\\b"},
+          {"name": "games", "pattern": "\\b(games|olympics)\\b"},
+          {"name": "banned", "pattern": "\\b(banned|prohibited|forbidden|not\\s+allowed|disallowed|outlawed|illegal)\\b"}
+        ],
+        "final_ru": [
+          {"name": "negation", "pattern": "\\bне\\s+(мог|смог|удалось|был\\s+в\\s+состоянии|имел\\s+возможност)"},
+          {"name": "medicine", "pattern": "(лекарств|препарат|медикамент|лечебн)"},
+          {"name": "pain", "pattern": "(бол[иьюя]|болев)"},
+          {"name": "games", "pattern": "(\\bигр(?:[аыеу]|ой|ою|ам|ами|ах)?\\b|олимпиад)"},
+          {"name": "banned", "pattern": "(запрещен|не\\s+разреш|под\\s+запрет|недопустим)"}
+        ]
+      }
+    },
+    {
+      "id": "1866",
+      "split": "test",
+      "file": "1046454661037945424.wav",
+      "bytes": 430138,
+      "sha256": "8a5a1b917e3baca628aa609f2d120fadd2f399c800de8a359fabc0178f008e8a",
+      "duration_s": 6.72,
+      "speech_onset_s": 0.7,
+      "speech_end_s": 6.56,
+      "speaker_gender": "MALE",
+      "tags": ["ordinal", "concrete_nouns"],
+      "source_cs": "Za prvé, většina jezdců nosí jezdecké boty s\u00a0podpatkem a\u00a0jemnou podrážkou, která je poměrně úzká.",
+      "reference_en": "First, most riders wear riding boots with a heel and a smooth sole that is fairly narrow.",
+      "reference_ru": "Во-первых, большинство наездников носят сапоги для верховой езды с каблуком и гладкой подошвой, которая довольно узкая.",
+      "rubric": {
+        "first_en": [
+          {"name": "first_or_most", "pattern": "\\b(first(?:ly)?|most|majority|to\\s+begin)\\b"},
+          {"name": "riders_or_boots", "pattern": "\\b(riders?|equestrians?|horsemen|jockeys?|drivers?|boots?|shoes?)\\b"}
+        ],
+        "first_ru": [
+          {"name": "first_or_most", "pattern": "(во[-\\s]+первых|сначала|прежде\\s+всего|первым\\s+делом|большинств)"},
+          {"name": "riders_or_boots", "pattern": "(наездник|всадник|ездок|гонщик|сапог|ботин)"}
+        ],
+        "final_en": [
+          {"name": "first", "pattern": "\\b(first(?:ly)?|to\\s+begin|for\\s+one)\\b"},
+          {"name": "riders", "pattern": "\\b(riders?|equestrians?|horsemen|jockeys?|riding)\\b"},
+          {"name": "boots", "pattern": "\\b(boots?|shoes?|footwear)\\b"},
+          {"name": "heel", "pattern": "\\bheels?\\b"},
+          {"name": "sole", "pattern": "\\bsoles?\\b"},
+          {"name": "narrow", "pattern": "\\b(narrow|slim|thin|slender)\\b"}
+        ],
+        "final_ru": [
+          {"name": "first", "pattern": "(во[-\\s]+первых|сначала|прежде\\s+всего|первым\\s+делом)"},
+          {"name": "riders", "pattern": "(наездник|всадник|ездок|верхов)"},
+          {"name": "boots", "pattern": "(сапог|ботин|обув)"},
+          {"name": "heel", "pattern": "каблук"},
+          {"name": "sole", "pattern": "подошв"},
+          {"name": "narrow", "pattern": "(узк|тонк)"}
+        ]
+      }
+    },
+    {
+      "id": "1988",
+      "split": "test",
+      "file": "10541617516173790866.wav",
+      "bytes": 499258,
+      "sha256": "1ea50de57c83f77b3a0fc182197f0189ed0733471f4cc5b8930a0d52abdc16fd",
+      "duration_s": 7.8,
+      "speech_onset_s": 0.86,
+      "speech_end_s": 7.22,
+      "speaker_gender": "MALE",
+      "tags": ["decade", "abstract_nouns"],
+      "source_cs": "Během dvacátých let převládaly u většiny občanů a národů postoje pacifismu a izolace.",
+      "reference_en": "During the 1920s, attitudes of pacifism and isolation prevailed among most citizens and nations.",
+      "reference_ru": "В двадцатые годы среди большинства граждан и народов преобладали настроения пацифизма и изоляции.",
+      "rubric": {
+        "first_en": [
+          {"name": "twenties", "pattern": "(?:\\b1920'?s|(?<!\\w)'?20'?s|\\btwenties)\\b"},
+          {"name": "during_or_prevailed", "pattern": "\\b(during|in\\s+the|throughout|prevail\\w*|predominat\\w*|dominat\\w*)\\b"}
+        ],
+        "first_ru": [
+          {"name": "twenties", "pattern": "(1920|20-?[хе]|двадцат)"},
+          {"name": "during_or_prevailed", "pattern": "(в\\s+течение|во\\s+время|в\\s+|преоблада|господствова|доминирова)"}
+        ],
+        "final_en": [
+          {"name": "twenties", "pattern": "(?:\\b1920'?s|(?<!\\w)'?20'?s|\\btwenties)\\b"},
+          {"name": "prevailed", "pattern": "\\b(prevail\\w*|predominat\\w*|dominat\\w*|widespread|common)\\b"},
+          {"name": "citizens", "pattern": "\\b(citizens?|people|inhabitants?|residents?)\\b"},
+          {"name": "nations", "pattern": "\\b(nations?|countries|peoples|states)\\b"},
+          {"name": "pacifism", "pattern": "\\bpacifis[mt]\\w*\\b"},
+          {"name": "isolation", "pattern": "\\bisolation\\w*\\b"}
+        ],
+        "final_ru": [
+          {"name": "twenties", "pattern": "(1920|20-?[хе]|двадцат)"},
+          {"name": "prevailed", "pattern": "(преоблада|господствова|доминирова|распростран)"},
+          {"name": "citizens", "pattern": "граждан"},
+          {"name": "nations", "pattern": "(народ|наци|стран|государств)"},
+          {"name": "pacifism", "pattern": "пацифизм"},
+          {"name": "isolation", "pattern": "изоляц"}
+        ]
+      }
+    },
+    {
+      "id": "1748",
+      "split": "test",
+      "file": "10681429783823013113.wav",
+      "bytes": 464698,
+      "sha256": "e636aea20cdcda033b0d8dea71280ad4ae75b37c274b600abc8f747bf8e7c850",
+      "duration_s": 7.26,
+      "speech_onset_s": 0.58,
+      "speech_end_s": 5.58,
+      "speaker_gender": "MALE",
+      "tags": ["time_number", "action"],
+      "source_cs": "Hasičské záchranné týmy nakonec ve 23:35 oheň uhasily.",
+      "reference_en": "Fire rescue teams eventually extinguished the fire at 23:35.",
+      "reference_ru": "Пожарно-спасательные команды в итоге потушили огонь в 23:35.",
+      "rubric": {
+        "first_en": [
+          {"name": "fire_rescue", "pattern": "\\b(fire(?:fighters?|fighting)?|rescue)\\b"},
+          {"name": "teams_or_crews", "pattern": "\\b(teams?|crews?|brigades?|units?|squads?|firefighters?|fighters?|services?|departments?|rescuers?)\\b"}
+        ],
+        "first_ru": [
+          {"name": "fire_rescue", "pattern": "(пожарн|спасател)"},
+          {"name": "teams_or_crews", "pattern": "(команд|бригад|отряд|групп|расчет|служб|пожарн)"}
+        ],
+        "final_en": [
+          {"name": "fire_rescue", "pattern": "\\b(fire(?:fighters?|fighting)?|rescue)\\b"},
+          {"name": "teams", "pattern": "\\b(teams?|crews?|brigades?|units?|squads?|firefighters?|fighters?|services?|departments?|rescuers?)\\b"},
+          {"name": "time_2335", "pattern": "(\\b23\\s*[:.]\\s*35\\b|\\b11\\s*[:.]\\s*35\\b)"},
+          {"name": "fire", "pattern": "\\b(fire|blaze|flames?)\\b"},
+          {"name": "extinguished", "pattern": "\\b(extinguish\\w*|put\\s+out|dous\\w*|quench\\w*|out)\\b"}
+        ],
+        "final_ru": [
+          {"name": "fire_rescue", "pattern": "(пожарн|спасател)"},
+          {"name": "teams", "pattern": "(команд|бригад|отряд|групп|расчет|служб|пожарн)"},
+          {"name": "time_2335", "pattern": "(\\b23\\s*[:.ч]\\s*35\\b|\\b23\\s+час\\w*\\s+35\\b|\\b11\\s*[:.]\\s*35\\b)"},
+          {"name": "fire", "pattern": "(огон|огн[яею]|пожар|плам)"},
+          {"name": "extinguished", "pattern": "(потуш|затуш|ликвидир|погас)"}
+        ]
+      }
+    },
+    {
+      "id": "819",
+      "split": "train",
+      "file": "1115535148456709993.wav",
+      "bytes": 276538,
+      "sha256": "0ae688f68d3533171546a11685f82d89fd3d29cc16273b04dec48f2a7f73509c",
+      "duration_s": 4.32,
+      "speech_onset_s": 0.96,
+      "speech_end_s": 3.56,
+      "speaker_gender": "FEMALE",
+      "tags": ["short_speech", "female_speaker"],
+      "source_cs": "Před a během cesty je potřeba zvážit mnoho věcí.",
+      "reference_en": "Before and during a trip, many things need to be considered.",
+      "reference_ru": "До и во время поездки нужно учесть много вещей.",
+      "rubric": {
+        "first_en": [
+          {"name": "before_or_during", "pattern": "\\b(before|prior|during|while|when)\\b"},
+          {"name": "trip_or_many", "pattern": "\\b(trips?|journeys?|travel(?:ling|ing|s)?|voyages?|roads?|ways?|many|lots?|numerous|things?)\\b"}
+        ],
+        "first_ru": [
+          {"name": "before_or_during", "pattern": "(\\bдо\\b|перед|во\\s+время|в\\s+ходе|в\\s+течение)"},
+          {"name": "trip_or_many", "pattern": "(поездк|путешеств|дорог|пут[иье]|мног|множеств|вещ)"}
+        ],
+        "final_en": [
+          {"name": "before", "pattern": "\\b(before|prior)\\b"},
+          {"name": "during", "pattern": "\\b(during|while|when|along|throughout)\\b"},
+          {"name": "trip", "pattern": "\\b(trips?|journeys?|travel(?:ling|ing|s)?|voyages?|roads?|ways?)\\b"},
+          {"name": "consider", "pattern": "\\b(consider\\w*|account|weigh\\w*|think\\s+about|keep\\s+in\\s+mind|bear\\s+in\\s+mind|reflect)\\b"},
+          {"name": "many_things", "pattern": "\\b(many|numerous|a\\s+lot|lots|much|multiple|several|various|things?|factors?|matters?|aspects?)\\b"}
+        ],
+        "final_ru": [
+          {"name": "before", "pattern": "(\\bдо\\b|перед)"},
+          {"name": "during", "pattern": "(во\\s+время|в\\s+ходе|в\\s+течение|в\\s+процессе)"},
+          {"name": "trip", "pattern": "(поездк|путешеств|дорог|пут[иье]|переезд)"},
+          {"name": "consider", "pattern": "(учест|учитыва|обдума|продума|взвеси|взвешива|прин[яи]т\\w*\\s+во\\s+внимание|рассмотр|подума)"},
+          {"name": "many_things", "pattern": "(мног|множеств|немало|ряд|масс|вещ|детал|момент|фактор)"}
+        ]
+      }
+    },
+    {
+      "id": "431",
+      "split": "train",
+      "file": "11207977810248678349.wav",
+      "bytes": 956218,
+      "sha256": "605e725f7ac877709beafa7d64011f2c975fea45d52678d50ca00e539ba56452",
+      "duration_s": 14.94,
+      "speech_onset_s": 2.14,
+      "speech_end_s": 13.62,
+      "speaker_gender": "FEMALE",
+      "tags": ["long_utterance", "multi_sentence", "segmentation", "female_speaker", "ordinal", "proper_nouns"],
+      "source_cs": "Rozloha činí z Turecka 37. největší zemi na světě. Je velké zhruba jako metropolitní Francie a Spojené království dohromady.",
+      "reference_en": "By area, Turkey is the 37th largest country in the world. It is roughly the size of metropolitan France and the United Kingdom combined.",
+      "reference_ru": "По площади Турция является 37-й по величине страной в мире. Она примерно такого же размера, как континентальная Франция и Великобритания вместе взятые.",
+      "rubric": {
+        "first_en": [
+          {"name": "turkey", "pattern": "\\bturkey\\w*\\b"},
+          {"name": "area_or_37", "pattern": "\\b(area|size|surface|territory|37(?:th)?|thirty[-\\s]seventh|largest|biggest)\\b"}
+        ],
+        "first_ru": [
+          {"name": "turkey", "pattern": "турци"},
+          {"name": "area_or_37", "pattern": "(площад|размер|территори|37|тридцать\\s+седьм|крупнейш|величин|больш)"}
+        ],
+        "final_en": [
+          {"name": "turkey", "pattern": "\\bturkey\\w*\\b"},
+          {"name": "num_37", "pattern": "\\b(37(?:th)?|thirty[-\\s]seventh)\\b"},
+          {"name": "world", "pattern": "\\b(world(?:'s)?|earth|globe|planet)\\b"},
+          {"name": "france", "pattern": "\\bfrance\\b"},
+          {"name": "uk", "pattern": "\\b(?:united\\s+kingdom|uk|u\\.k\\.|great\\s+britain|britain)(?!\\w)"},
+          {"name": "combined", "pattern": "\\b(combined|together|put\\s+together|jointly)\\b"}
+        ],
+        "final_ru": [
+          {"name": "turkey", "pattern": "турци"},
+          {"name": "num_37", "pattern": "(\\b37(?:[-\\s]?(?:е|я|й|ю|ой|ей|ом|ым|ого))?\\b|тридцать\\s+седьм)"},
+          {"name": "world", "pattern": "(мир[аеу]?|планет|земл)"},
+          {"name": "france", "pattern": "франци"},
+          {"name": "uk", "pattern": "(великобритан|соединенн\\w*\\s+королевств|британ)"},
+          {"name": "combined", "pattern": "(вместе|в\\s+совокупности|сложенн|суммарно)"}
+        ]
+      }
+    }
+  ]
+}
