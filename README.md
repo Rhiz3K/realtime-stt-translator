@@ -426,6 +426,7 @@ titulků viditelnou při vykreslení stránky. Testy v CI používají náhrady 
 Dne 29. listopadu 2026 jsme přehráli osm veřejných českých nahrávek FLEURS v reálném čase přes záložní
 cestu `/ws/audio`. Chromium měřilo, kdy divák uvidí překlad splňující předem určená významová kritéria v
 **angličtině i ruštině**. Čas prvního páru běží od začátku řeči, čas finálního páru od jejího konce.
+Oba časy začínají po otevření relace. Průběžný text může být vidět dříve, než splní obsahovou kontrolu.
 Medián (p50) a p95 počítáme z vyhovujících klipů. Sloupce s počty zahrnují všechny pokusy. Malá sada čtené
 řeči nepokrývá hlučný rozhovor ani rozpoznávání přes Web Speech v cílovém prohlížeči. Slovní kontrola může
 vynechat platnou parafrázi. [Postup spuštění](benchmarks/README.md) ·
@@ -445,7 +446,10 @@ pro finální překlad `gemini-3.5-flash-lite`.
 | OpenAI HTTP | 16/16 | 3,12 / 4,73 | 15/16 | 1,56 / 1,99 |
 | OpenAI WebSocket | 16/16 | 2,98 / 3,92 | 14/16 | 1,36 / 1,56 |
 
-U OpenAI všech 16 relací v každé variantě řádně skončilo. U Googlu všech 16 skončilo chybovým stavem při
+U OpenAI se v každé variantě zobrazil finální překlad ve všech 16 relacích a všechny řádně skončily.
+Všechny tři pokusy, které nesplnily finální kontrolu, minuly totéž ruské slovní kritérium u klipu
+`1988`. Rozdíl 15/16 proti 14/16 tak sám o sobě nevypovídá o obecné kvalitě překladu.
+U Googlu všech 16 relací skončilo chybovým stavem při
 Stop. V průchodu s úplnou diagnostikou šlo ve všech osmi případech o nepotvrzený konec audia
 (`transcription_incomplete`). Již zobrazené finální překlady se do výsledků počítají.
 
@@ -487,11 +491,15 @@ předplatné vyžaduje provoz typický pro kódovacího agenta.
 
 ### Doporučená kombinace
 
-- **Pro živé titulky v dnešní aplikaci** zvolte `CAPTION_PROVIDER=openai` a
-  `OPENAI_TRANSLATION_TRANSPORT=websocket`. Primárně přepisuje prohlížeč přes Web Speech (`cs-CZ`), v
-  záloze přepisuje `gpt-live-transcribe`. Obě cesty překládá `gpt-6-luna` Fast. V záložní cestě měl
-  WebSocket z nasaditelných konfigurací nejnižší p95 prvního i finálního překladu. Při překladu přes HTTP
-  splnil finální kontrolu jeden pokus navíc (15/16 oproti 14/16).
+- **Pro běžný provoz** doporučujeme `CAPTION_PROVIDER=openai` a `OPENAI_TRANSLATION_TRANSPORT=http`.
+  Primárně přepisuje prohlížeč přes Web Speech (`cs-CZ`), záložní přepis obstarává `gpt-live-transcribe`.
+  Obě cesty překládá `gpt-6-luna` Fast. Při simulovaném výpadku druhého ze čtyř překladů přes HTTP
+  aplikace označila chybějící větu a zobrazila obě následující.
+- **Pro co nejrychlejší titulky na stabilním spojení** má smysl přepnout překlad na
+  `OPENAI_TRANSLATION_TRANSPORT=websocket`. Ve dvou průchodech měl nejnižší p95 prvního i finálního
+  vyhovujícího páru. Příprava spojení však trvala v mediánu 1,21 s oproti 0,89 s u HTTP.
+  Při ztrátě překladového WebSocketu po první ze čtyř potvrzených vět aplikace relaci ukončila
+  a tři čekající věty se v historii neobjevily.
 - **Pro experiment s OpenRouterem** vychází `microsoft/mai-transcribe-2` pro přepis a `z-ai/glm-5.3-flash`
   pro oba překlady. Pro živý náhled adaptér každých 2,4 s znovu odeslal dosud přijatou část řečového
   úseku. Medián prvního páru byl blízký OpenAI WebSocketu, ale p95 byl o 1,85 s delší. Pokud divák může
