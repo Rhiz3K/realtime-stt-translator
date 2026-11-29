@@ -483,6 +483,7 @@ class TranslationCoordinator:
         self._report = report
         self._hypotheses = 0
         self._finals_received = 0
+        self._finals_reported = 0
         self._audio_started_at: float | None = None
         self._first_stt_ms: int | None = None
         self._queue = _LatestTranslationQueue()
@@ -776,15 +777,7 @@ class TranslationCoordinator:
                     <= max(self._withdrawn_revision, self._latest_final_revision)
                 ):
                     return
-                await self._emit(
-                    {
-                        "type": "error",
-                        "code": "translation_failed"
-                        if work.kind == "final"
-                        else "interim_translation_failed",
-                        "recoverable": True,
-                    }
-                )
+                await self._emit_failure(work.kind)
                 await self._telemetry(work.kind, "failed", queue_ms=queue_ms)
                 return
 
@@ -812,10 +805,29 @@ class TranslationCoordinator:
             if work.kind == "interim":
                 self._active_interim_in_flight = False
 
+    async def _emit_failure(self, kind: TranscriptKind) -> None:
+        await self._emit(
+            {
+                "type": "error",
+                "code": "translation_failed" if kind == "final" else "interim_translation_failed",
+                "recoverable": True,
+            }
+        )
+        if kind == "final":
+            self._finals_reported += 1
+
+    async def report_missing_finals(self) -> None:
+        # Called after the FIFO is closed and drained. A lost transport leaves
+        # a suffix of admitted finals without either a pair or a failure row.
+        for _ in range(self._finals_received - self._finals_reported):
+            await self._emit_failure("final")
+
     async def _publish(
         self, kind: TranscriptKind, pair: TranslationPair, queue_ms: int, translation_ms: int
     ) -> None:
         await self._emit({"type": kind, "en": pair["en"], "ru": pair["ru"]})
+        if kind == "final":
+            self._finals_reported += 1
         await self._telemetry(
             kind, "translated", queue_ms=queue_ms, translation_ms=translation_ms
         )

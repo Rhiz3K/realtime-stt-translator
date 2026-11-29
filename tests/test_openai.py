@@ -457,6 +457,49 @@ def test_identical_preview_reused_only_for_matching_final_in_same_segment(
     assert summary["final_received"] == 2 and summary["final_reused"] == 1
 
 
+def test_socket_loss_preserves_cached_pair_and_counts_only_unreported_finals():
+    async def scenario():
+        disconnected = asyncio.get_running_loop().create_future()
+        previewed, failed = asyncio.Event(), asyncio.Event()
+        calls, messages = [], []
+
+        async def translate(text, kind):
+            calls.append((text, kind))
+            if kind == "final":
+                raise TranslationFailure("failed request")
+            return {"en": "Again.", "ru": "Снова."}
+
+        async def emit(message):
+            messages.append(message)
+            if message["type"] == "interim":
+                previewed.set()
+            elif message["type"] == "error":
+                failed.set()
+
+        translator = SimpleNamespace(
+            interim_matches_final=True, disconnected=disconnected, translate=translate
+        )
+        actor = TranslationCoordinator(translator, emit)
+        worker = asyncio.create_task(actor.run())
+        actor.submit("final", "První.")
+        await failed.wait()
+        actor.submit("interim", "Znovu.")
+        await previewed.wait()
+        disconnected.set_result(OpenAIUnavailable())
+        actor.submit("final", "Znovu.")
+        actor.submit("final", "Znovu.")
+        actor.close()
+        await worker
+        await actor.report_missing_finals()
+
+        gap = {"type": "error", "code": "translation_failed", "recoverable": True}
+        pair = {"en": "Again.", "ru": "Снова."}
+        assert messages == [gap, {"type": "interim", **pair}, {"type": "final", **pair}, gap]
+        assert calls == [("První.", "final"), ("Znovu.", "interim")]
+
+    asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
 def test_resampling_is_continuous_across_short_and_odd_sized_frames():
     samples = struct.pack("<101h", *range(-50, 51))
     together = PCM24k().convert(samples)
@@ -782,6 +825,101 @@ def reply_to_final(ws, responses, text):
 
 
 @pytest.mark.parametrize("path", ["audio", "transcript"])
+@pytest.mark.parametrize("stop_first", [False, True], ids=["listening", "draining"])
+def test_translation_socket_loss_marks_each_admitted_final(
+    openai_endpoints, monkeypatch, path, stop_first
+):
+    client, speech, responses = openai_endpoints
+    texts = ["První.", "Znovu.", "Znovu.", "Poslední."]
+    admitted = threading.Event()
+    draining = threading.Event()
+    submit = TranslationCoordinator.submit
+    close = TranslationCoordinator.close
+
+    def observe(coordinator, kind, text):
+        accepted = submit(coordinator, kind, text)
+        if accepted and kind == "final" and text == texts[-1]:
+            admitted.set()
+        return accepted
+
+    def observe_close(coordinator):
+        close(coordinator)
+        draining.set()
+
+    monkeypatch.setattr(TranslationCoordinator, "submit", observe)
+    monkeypatch.setattr(TranslationCoordinator, "close", observe_close)
+    with client.websocket_connect(f"/ws/{path}", headers={"origin": "http://testserver"}) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        if path == "audio":
+            items = ["a", "b", "c", "d"]
+            commit_turns(ws, speech, items)
+            for item, text in zip(items, texts, strict=True):
+                ws.portal.call(speech.inbound.put, transcription(item, "completed", transcript=text))
+        else:
+            for text in texts:
+                ws.send_json({"type": "final", "text": text})
+        assert admitted.wait(2)
+        reply_to_final(ws, responses, texts[0])
+        assert next_message(ws) == {"type": "final", "en": "EN První.", "ru": "RU První."}
+        assert ws.portal.call(responses.next_request, "response.create")["input"] == texts[1]
+        if stop_first:
+            ws.send_json({"type": "stop"})
+            assert draining.wait(2)
+        ws.portal.call(responses.close)
+        messages = terminal_messages(ws)
+
+    terminal = {"type": "error", "code": "openai_unavailable", "recoverable": True}
+    gap = {"type": "error", "code": "translation_failed", "recoverable": True}
+    assert messages == [terminal, gap, gap, gap]
+    assert [r["input"] for r in responses.sent if r.get("generate") is not False] == texts[:2]
+
+
+def test_failed_live_transcription_notifies_browser_before_finishing_accepted_audio(
+    openai_endpoints, monkeypatch
+):
+    client, speech, responses = openai_endpoints
+    write_started = threading.Event()
+    release_write = asyncio.Event()
+    queued_frame = b"\x00\x10" * 1600
+    send_audio = OpenAIAudioSession.send_audio
+
+    async def hold_queued_frame(session, frame):
+        if frame == queued_frame:
+            write_started.set()
+            await release_write.wait()
+        await send_audio(session, frame)
+
+    monkeypatch.setattr(OpenAIAudioSession, "send_audio", hold_queued_frame)
+    with client.websocket_connect("/ws/audio", headers={"origin": "http://testserver"}) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        commit_turns(ws, speech, ["a", "b"])
+        ws.send_bytes(queued_frame)
+        assert write_started.wait(2)
+        ws.portal.call(speech.inbound.put, transcription("a", "failed"))
+        assert next_message(ws) == {"type": "interim_reset"}
+        try:
+            assert next_message(ws) == {
+                "type": "error", "code": "openai_unavailable", "recoverable": True
+            }
+            ws.send_bytes(bytes(3200))
+        finally:
+            ws.portal.call(release_write.set)
+        ws.portal.call(speech.next_request, "input_audio_buffer.commit")
+        ws.portal.call(speech.inbound.put, {
+            "type": "input_audio_buffer.committed", "item_id": "c", "previous_item_id": "b"
+        })
+        # Both the committed successor and the frame admitted before the failure survive.
+        for item, text in (("b", "Druhá."), ("c", "Třetí.")):
+            ws.portal.call(speech.inbound.put, transcription(item, "completed", transcript=text))
+            reply_to_final(ws, responses, text)
+        assert terminal_messages(ws) == [
+            {"type": "final", "en": "EN " + text, "ru": "RU " + text}
+            for text in ("Druhá.", "Třetí.")
+        ]
+    assert sum(r["type"] == "input_audio_buffer.append" for r in speech.sent) == 3
+
+
+@pytest.mark.parametrize("path", ["audio", "transcript"])
 @pytest.mark.parametrize(
     "failure",
     [
@@ -834,7 +972,11 @@ def test_responses_disconnect_stops_the_websocket_without_client_stop(
             ws.portal.call(release_close.set)
         else:
             ws.send_json({"type": "final", "text": "Pozdě"})
-        assert terminal_messages(ws) == []
+        gaps = terminal_messages(ws)
+        assert gaps == (
+            [{"type": "error", "code": "translation_failed", "recoverable": True}]
+            if failure is not None else []
+        )
     assert sum(e["type"] == "input_audio_buffer.append" for e in speech.sent) == (
         path == "audio"
     )
