@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 from collections import deque
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -163,12 +164,6 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
-app = FastAPI(title="Czech live translation", docs_url=None, redoc_url=None)
-app.add_middleware(SecurityHeadersMiddleware)
-app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
-templates = Jinja2Templates(directory=BASE_DIR / "templates")
-
-
 def configuration_errors() -> list[str]:
     failures: list[str] = []
     if not GEMINI_API_KEY or GEMINI_API_KEY.lower() in _PLACEHOLDERS:
@@ -185,6 +180,22 @@ def configuration_errors() -> list[str]:
         if AUTH_COOKIE_SECURE_RAW and not _valid_optional_bool(AUTH_COOKIE_SECURE_RAW):
             failures.append("auth_cookie_secure_invalid")
     return failures
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    failures = configuration_errors()
+    if failures:
+        logger.warning("Readiness configuration errors: %s", ", ".join(failures))
+    yield
+
+
+app = FastAPI(
+    title="Czech live translation", docs_url=None, redoc_url=None, lifespan=_lifespan
+)
+app.add_middleware(SecurityHeadersMiddleware)
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+templates = Jinja2Templates(directory=BASE_DIR / "templates")
 
 
 def _b64url_encode(value: bytes) -> str:
@@ -313,30 +324,38 @@ def _prune_login_attempts(client_ip: str, now: float) -> deque[float] | None:
     return attempts
 
 
-def _check_login_rate_limit(client_ip: str) -> bool:
-    with _login_attempts_lock:
-        attempts = _prune_login_attempts(client_ip, time.monotonic())
-        return attempts is None or len(attempts) < _LOGIN_MAX_ATTEMPTS
+def _login_eviction_candidate(now: float) -> str | None:
+    """Prefer expired records, then the oldest client below the limit."""
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    oldest_unblocked = None
+    for client_ip, attempts in _login_attempts.items():
+        if attempts[-1] <= cutoff:
+            return client_ip
+        if oldest_unblocked is None and (
+            len(attempts) < _LOGIN_MAX_ATTEMPTS or attempts[0] <= cutoff
+        ):
+            oldest_unblocked = client_ip
+    return oldest_unblocked
 
 
-def _record_login_attempt(client_ip: str) -> None:
+def _allow_login_attempt(client_ip: str, *, password_matches: bool) -> bool:
     with _login_attempts_lock:
         now = time.monotonic()
         attempts = _prune_login_attempts(client_ip, now)
-        if attempts is None:
-            if len(_login_attempts) >= _LOGIN_TRACKED_IP_CAP:
-                for tracked_ip in list(_login_attempts):
-                    _prune_login_attempts(tracked_ip, now)
-            if len(_login_attempts) >= _LOGIN_TRACKED_IP_CAP:
-                _login_attempts.pop(next(iter(_login_attempts)))
-            attempts = deque()
-            _login_attempts[client_ip] = attempts
-        attempts.append(now)
+        if attempts is not None and len(attempts) >= _LOGIN_MAX_ATTEMPTS:
+            return False
+        if attempts is None and len(_login_attempts) >= _LOGIN_TRACKED_IP_CAP:
+            candidate = _login_eviction_candidate(now)
+            if candidate is None:
+                return False
+            if not password_matches:
+                del _login_attempts[candidate]
 
-
-def _clear_login_attempts(client_ip: str) -> None:
-    with _login_attempts_lock:
-        _login_attempts.pop(client_ip, None)
+        if password_matches:
+            _login_attempts.pop(client_ip, None)
+        else:
+            _login_attempts.setdefault(client_ip, deque()).append(now)
+        return True
 
 
 def _render_login(
@@ -361,11 +380,8 @@ async def health_live() -> dict[str, str]:
 
 @app.get("/health/ready")
 async def health_ready():
-    failures = configuration_errors()
-    if failures:
-        return JSONResponse(
-            {"status": "not_ready", "checks": failures}, status_code=503
-        )
+    if configuration_errors():
+        return JSONResponse({"status": "not_ready"}, status_code=503)
     return {"status": "ready"}
 
 
@@ -399,17 +415,16 @@ async def login(
         raise HTTPException(status_code=403, detail="Cross-origin login not allowed")
 
     client_ip = request.client.host if request.client else "0.0.0.0"
-    if not _check_login_rate_limit(client_ip):
+    password_matches = secrets.compare_digest(
+        password.encode("utf-8"), APP_PASSWORD.encode("utf-8")
+    )
+    if not _allow_login_attempt(client_ip, password_matches=password_matches):
         raise HTTPException(status_code=429, detail="Too many login attempts")
 
     next_path = sanitize_next_path(next_path)
-    if not secrets.compare_digest(
-        password.encode("utf-8"), APP_PASSWORD.encode("utf-8")
-    ):
-        _record_login_attempt(client_ip)
+    if not password_matches:
         return _render_login(request, next_path=next_path, invalid_pwd=True)
 
-    _clear_login_attempts(client_ip)
     response = RedirectResponse(url=next_path, status_code=303)
     response.set_cookie(
         AUTH_COOKIE_NAME,

@@ -36,6 +36,8 @@ mikrofon → /ws/audio (PCM16, mono, 16 kHz)
   Také limiter přihlášení je lokální procesu;
   více workerů nebo replik násobí limity. Pro společný limit je nutná externí
   koordinace; výchozí Docker spouští jeden worker.
+  Pokud se tabulka zaplní aktivními blokacemi, nová adresa dostane HTTP 429
+  do vypršení první blokace.
 - Přenosová fronta prohlížeče má pevný limit 16 000 B (0,5 s PCM). Pokud síť
   nestíhá, mikrofon se zastaví a v historii zůstane upozornění na možnou mezeru.
 - Aplikace neukládá audio ani přepisy. Web Speech může audio zpracovávat přes
@@ -323,7 +325,9 @@ docker run --rm --env-file .env -p 8000:8000 czech-live-translator
 
 Kontejner běží pod neprivilegovaným uživatelem. `GET /health/live` ověřuje běh
 procesu a `GET /health/ready` vrací 200 pouze s použitelnou Google a auth
-konfigurací. Docker `HEALTHCHECK` používá `/health/ready`.
+konfigurací. Při chybě vrátí HTTP 503 s tělem `{"status":"not_ready"}`.
+Důvody chybné konfigurace aplikace zapíše do serverového logu při startu.
+Docker `HEALTHCHECK` používá `/health/ready`.
 
 V Coolify vyberte build pack **Dockerfile**, soubor `/Dockerfile` a port `8000`.
 Pokud nastavujete vlastní Healthcheck v Coolify, použijte typ **CMD** a příkaz
