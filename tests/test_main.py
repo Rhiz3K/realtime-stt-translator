@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import threading
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -496,16 +497,18 @@ def test_web_speech_server_limit_finishes_without_opening_google_stt(
     assert fake.connect_calls == []
 
 
-def test_readiness_requires_google_key(monkeypatch):
-    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+def test_readiness_reports_configuration_errors_only_in_server_logs(monkeypatch, caplog):
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "private-test-password")
+    monkeypatch.setattr(main, "AUTH_SECRET", "private-test-signing-key")
     monkeypatch.setattr(main, "GEMINI_API_KEY", "")
     with TestClient(main.app) as client:
         response = client.get("/health/ready")
     assert response.status_code == 503
-    assert response.json() == {
-        "status": "not_ready",
-        "checks": ["gemini_api_key_missing"],
-    }
+    assert response.json() == {"status": "not_ready"}
+    assert "gemini_api_key_missing" in caplog.text
+    assert "private-test-password" not in caplog.text
+    assert "private-test-signing-key" not in caplog.text
 
 
 def test_readiness_accepts_fixed_google_pipeline(open_client):
@@ -574,6 +577,52 @@ def test_login_sets_http_only_cookie_and_unlocks_app(monkeypatch):
     assert "HttpOnly" in response.headers["set-cookie"]
     assert "SameSite=lax" in response.headers["set-cookie"]
     assert page.status_code == 200
+
+
+def test_full_login_table_evicts_expired_then_unblocked_records(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(main, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(main, "_LOGIN_TRACKED_IP_CAP", 3)
+    monkeypatch.setattr(main, "_LOGIN_MAX_ATTEMPTS", 2)
+    main._login_attempts.update(
+        {
+            "blocked": deque([now - 1, now]),
+            "partial": deque([now]),
+            "expired": deque([now - main._LOGIN_WINDOW_SECONDS]),
+        }
+    )
+
+    assert main._allow_login_attempt("new", password_matches=False)
+    assert set(main._login_attempts) == {"blocked", "partial", "new"}
+    assert main._allow_login_attempt("another", password_matches=False)
+    assert set(main._login_attempts) == {"blocked", "new", "another"}
+    assert not main._allow_login_attempt("blocked", password_matches=True)
+
+
+def test_login_with_all_slots_blocked_recovers_at_window_boundary(monkeypatch):
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=main.time.time)
+    monkeypatch.setattr(main, "time", clock)
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "test-password")
+    monkeypatch.setattr(main, "AUTH_SECRET", "test-signing-key")
+    monkeypatch.setattr(main, "_LOGIN_TRACKED_IP_CAP", 1)
+    monkeypatch.setattr(main, "_LOGIN_MAX_ATTEMPTS", 2)
+    main._login_attempts["blocked"] = deque([now - main._LOGIN_WINDOW_SECONDS + 1, now])
+
+    with TestClient(main.app) as client:
+        for password in ("wrong", "test-password"):
+            response = client.post(
+                "/login", data={"password": password}, follow_redirects=False
+            )
+            assert response.status_code == 429
+        assert set(main._login_attempts) == {"blocked"}
+
+        now += 1
+        response = client.post(
+            "/login", data={"password": "test-password"}, follow_redirects=False
+        )
+        assert response.status_code == 303
 
 
 def test_login_form_preserves_same_origin_for_native_post(monkeypatch):
