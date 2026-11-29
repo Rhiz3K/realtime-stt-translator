@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Literal
 
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
@@ -20,10 +21,11 @@ from app.google_audio import (
     MAX_FINAL_BACKLOG,
     MAX_TRANSCRIPT_CHARS,
     AudioSegmenter,
-    TranscriptKind,
     TranslationBacklogFull,
 )
 from app.openai_translation import OpenAIUnavailable, openai_socket, upstream_error
+
+AudioEvent = tuple[Literal["interim", "final", "failed"], str]
 
 
 class PCM24k:
@@ -65,16 +67,19 @@ class OpenAIAudioSession:
         self.samples = 0
         self.submitted = self.finished = 0
         self.ending = False
+        self.item_failed = False
         self.already_final = asyncio.Event()
         self.items: dict[str, _Item] = {}
         self.successors: dict[str | None, str] = {}
         self.recent = deque(maxlen=MAX_FINAL_BACKLOG * 2)
         self.previous_final: str | None = None
-        self.last_ack: str | None = None
         self.preview: tuple[str, str] | None = None
 
     async def send(self, event: dict) -> None:
-        await self.socket.send(json.dumps(event))
+        try:
+            await self.socket.send(json.dumps(event))
+        except (OSError, WebSocketException):
+            raise OpenAIUnavailable() from None
 
     async def configure(self) -> None:
         await self.send(
@@ -143,7 +148,19 @@ class OpenAIAudioSession:
     async def close(self) -> None:
         await self.socket.close()
 
-    def events(self, event: dict) -> Iterator[tuple[TranscriptKind, str]]:
+    def drain_confirmed_finals(self) -> Iterator[str]:
+        """After the reader stops, release completed successors across unresolved gaps."""
+        previous = self.previous_final
+        for _ in range(self.submitted - self.finished):
+            key = self.successors.pop(previous, None)
+            if key is None:
+                break
+            item = self.items.pop(key)
+            previous = key
+            if item.final and not item.failed:
+                yield item.final
+
+    def events(self, event: dict) -> Iterator[AudioEvent]:
         typ = event.get("type")
         if typ == "error":
             raise upstream_error(event)
@@ -165,21 +182,30 @@ class OpenAIAudioSession:
         if typ == "input_audio_buffer.committed":
             if item.committed:
                 return
-            previous = event.get("previous_item_id", self.last_ack)
+            previous = event.get("previous_item_id")
+            if previous is None:
+                # Extend the known speech order for null or omitted predecessors.
+                # Unrooted explicit links may have arrived ahead of this acknowledgement.
+                previous = self.previous_final
+                for _ in range(len(self.successors)):
+                    if previous not in self.successors:
+                        break
+                    previous = self.successors[previous]
             if previous is not None and (
                 not isinstance(previous, str) or len(previous) > 256
             ):
                 raise OpenAIUnavailable()
-            if previous in self.successors and self.successors[previous] != key:
+            if previous == key or (
+                previous in self.successors and self.successors[previous] != key
+            ):
                 raise OpenAIUnavailable()
             self.successors[previous] = key
-            self.last_ack = key
             item.committed = True
         elif typ.endswith(".completed"):
             final = event.get("transcript")
             if not isinstance(final, str) or len(final) > MAX_TRANSCRIPT_CHARS:
                 raise OpenAIUnavailable()
-            if item.final is not None:
+            if item.final is not None or item.failed:
                 return
             item.final = final.strip()
             usage = event.get("usage")
@@ -197,8 +223,9 @@ class OpenAIAudioSession:
                             "transcription_usage", audio_ms=round(1000 * seconds)
                         )
         elif typ.endswith(".failed"):
-            item.failed = True
-        elif item.final is None:
+            if item.final is None:
+                item.failed = True
+        elif item.final is None and not item.failed:
             delta = event.get("delta")
             if (
                 not isinstance(delta, str)
@@ -209,9 +236,7 @@ class OpenAIAudioSession:
 
         while (first := self.successors.get(self.previous_final)) is not None:
             candidate = self.items[first]
-            if candidate.failed:
-                raise OpenAIUnavailable()
-            if candidate.final is None:
+            if candidate.final is None and not candidate.failed:
                 break
             del self.successors[self.previous_final], self.items[first]
             self.previous_final = first
@@ -221,7 +246,10 @@ class OpenAIAudioSession:
                 raise OpenAIUnavailable()
             had_preview = self.preview is not None and self.preview[0] == first
             self.preview = None
-            if candidate.final:
+            if candidate.failed:
+                self.item_failed = True
+                yield "failed", ""
+            elif candidate.final:
                 yield "final", candidate.final
             elif had_preview:
                 yield "interim", ""
@@ -231,11 +259,16 @@ class OpenAIAudioSession:
         if first is not None:
             candidate = self.items[first]
             preview = (first, candidate.draft.strip())
-            if candidate.final is None and preview[1] and preview != self.preview:
+            if (
+                not candidate.failed
+                and candidate.final is None
+                and preview[1]
+                and preview != self.preview
+            ):
                 self.preview = preview
                 yield "interim", preview[1]
 
-    async def transcripts(self) -> AsyncIterator[tuple[TranscriptKind, str]]:
+    async def transcripts(self) -> AsyncIterator[AudioEvent]:
         stop = asyncio.create_task(self.already_final.wait())
         messages = aiter(self.socket)
         read = None
@@ -251,7 +284,7 @@ class OpenAIAudioSession:
                     yield event
                 if self.ending and self.finished == self.submitted:
                     return
-        except (StopAsyncIteration, WebSocketException):
+        except (StopAsyncIteration, OSError, WebSocketException):
             if not self.ending or self.finished != self.submitted:
                 raise OpenAIUnavailable() from None
         finally:

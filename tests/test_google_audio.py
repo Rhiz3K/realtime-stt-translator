@@ -209,13 +209,14 @@ def test_empty_or_unrelated_google_message_is_ignored():
     assert google_audio.transcript_from_message(_message(interim="  ")) is None
 
 
-def test_nonterminal_google_output_cannot_be_committed_even_with_valid_json():
+@pytest.mark.parametrize("reason", ["MAX_TOKENS", None])
+def test_nonterminal_google_output_cannot_be_committed_even_with_valid_json(reason):
     async def scenario():
         class Models:
             async def generate_content(self, **_):
                 return SimpleNamespace(
                     parsed={"en": "A", "ru": "А"},
-                    candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+                    candidates=[SimpleNamespace(finish_reason=reason)],
                 )
 
         translator = google_audio.GeminiPairTranslator(SimpleNamespace(models=Models()))
@@ -264,6 +265,8 @@ class _Models:
         value = self.responses.pop(0)
         if isinstance(value, BaseException):
             raise value
+        if not hasattr(value, "candidates"):
+            value.candidates = [SimpleNamespace(finish_reason="STOP")]
         return value
 
 
@@ -608,6 +611,34 @@ def test_interim_failure_is_reported_without_retry_and_next_final_survives(monke
         {"type": "final", "en": "Final", "ru": "Финал"},
     ]
     assert len(models.calls) == 2
+
+
+def test_confirmed_successors_wait_for_space_behind_accepted_finals(monkeypatch):
+    monkeypatch.setattr(google_audio, "MAX_FINAL_BACKLOG", 1)
+
+    async def scenario():
+        delivered = []
+
+        class Translator:
+            async def translate(self, text, kind):
+                return {"en": text, "ru": text}
+
+        async def emit(pair):
+            delivered.append(pair["en"])
+
+        actor = google_audio.TranslationCoordinator(Translator(), emit)
+        actor.submit("final", "první")
+        actor.stop_previews()
+        waiting = asyncio.create_task(actor.accept_confirmed_tail("druhá"))
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        worker = asyncio.create_task(actor.run())
+        await asyncio.wait_for(waiting, 1)
+        actor.close()
+        await worker
+        assert delivered == ["první", "druhá"]
+
+    asyncio.run(scenario())
 
 
 def test_telemetry_measures_provider_time_not_browser_send_time(monkeypatch):

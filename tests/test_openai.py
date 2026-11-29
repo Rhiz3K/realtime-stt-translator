@@ -1,16 +1,19 @@
 import asyncio
 import base64
 import json
+import logging
 import struct
+import time
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from app import main
-from app.endpoint_settings import DEFAULTS
+from app import diagnostics, google_audio, main, openai_audio, openai_translation
+from app.endpoint_settings import DEFAULTS, EndpointSettings
 from app.google_audio import TranslationCoordinator, TranslationFailure
 from app.openai_audio import OpenAIAudioSession, PCM24k
 from app.openai_translation import (
@@ -54,7 +57,17 @@ class Socket:
 
     async def __aiter__(self):
         while (event := await self.inbound.get()) is not None:
+            if isinstance(event, Exception):
+                raise event
             yield json.dumps(event)
+
+
+def diagnostic_records(caplog):
+    return [
+        json.loads(record.getMessage().removeprefix("translator "))
+        for record in caplog.records
+        if record.getMessage().startswith("translator ")
+    ]
 
 
 def test_streamed_http_validates_the_completed_pair_and_one_final_retry():
@@ -92,6 +105,102 @@ def test_streamed_http_validates_the_completed_pair_and_one_final_retry():
     asyncio.run(scenario())
 
 
+def test_sequential_streamed_http_captions_reuse_the_same_connection(monkeypatch):
+    async def scenario():
+        requests = []
+        serving = set()
+        event = {"type": "response.completed", "response": response()}
+        result = ("data: " + json.dumps(event) + "\n\n").encode()
+
+        async def serve(reader, writer):
+            serving.add(asyncio.current_task())
+            try:
+                while True:
+                    headers = await reader.readuntil(b"\r\n\r\n")
+                    size = next(
+                        int(line.split(b":", 1)[1])
+                        for line in headers.splitlines()
+                        if line.lower().startswith(b"content-length:")
+                    )
+                    await reader.readexactly(size)
+                    requests.append(writer.get_extra_info("peername"))
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    )
+                    writer.write(f"{len(result):x}\r\n".encode() + result + b"\r\n")
+                    await writer.drain()
+                    await asyncio.sleep(0.01)
+                    writer.write(b"e\r\ndata: [DONE]\n\n\r\n0\r\n\r\n")
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionError):
+                pass
+            finally:
+                writer.close()
+                serving.discard(asyncio.current_task())
+
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setattr(
+                openai_translation, "RESPONSES_URL", f"http://127.0.0.1:{port}/"
+            )
+            async with httpx.AsyncClient(trust_env=False) as client:
+                translator = OpenAIPairTranslator(ResponsesHTTP(client), DEFAULTS)
+                for text in ("Jedna.", "Dvě.", "Tři."):
+                    assert await translator.translate(text, "final") == {
+                        "en": "Yes",
+                        "ru": "Да",
+                    }
+            await asyncio.gather(*serving)
+        assert len(requests) == 3 and len(set(requests)) == 1
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+@pytest.mark.parametrize(
+    "data, code",
+    [
+        ("{invalid", "invalid_json"),
+        ("[]", "invalid_response"),
+        ('{"type":"response.completed"}', "invalid_response"),
+        ('{"type":"response.completed","response":[]}', "invalid_response"),
+    ],
+)
+def test_malformed_response_stream_reports_one_timed_failure(
+    data, code, monkeypatch, caplog
+):
+    now = 1.0
+    calls = 0
+    monkeypatch.setattr(
+        openai_translation, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+
+    async def handle(_request):
+        nonlocal calls, now
+        calls += 1
+        now += 0.237
+        return httpx.Response(200, text=f"data: {data}\n\n")
+
+    async def scenario():
+        with diagnostics.session("web_speech"):
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(handle)
+            ) as client:
+                translator = OpenAIPairTranslator(ResponsesHTTP(client), DEFAULTS)
+                with pytest.raises(TranslationFailure) as failed:
+                    await translator.translate("Ano.", "final")
+                assert failed.value.diagnostic_code == code
+
+    asyncio.run(scenario())
+    assert calls == 1
+    records = diagnostic_records(caplog)
+    attempts = [r for r in records if r["event"] == "translation_attempt_failed"]
+    assert [(r["attempt"], r["attempt_ms"], r["error_code"]) for r in attempts] == [
+        (1, 237, code)
+    ]
+    assert records[-1]["retries"] == 0
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -107,6 +216,8 @@ def test_streamed_http_validates_the_completed_pair_and_one_final_retry():
             ],
         },
         response(ru=" "),
+        {"status": "completed", "output": [None]},
+        {"status": "completed", "output": [{"type": "message", "content": None}]},
     ],
 )
 def test_invalid_or_partial_output_is_never_shown(invalid):
@@ -200,41 +311,112 @@ def test_socket_reuses_lanes_after_their_reply_and_ignores_cancelled_preview():
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("already_done", [True, False])
-def test_identical_preview_reused_only_for_matching_final_in_same_segment(already_done):
+def test_socket_write_disconnect_releases_the_other_pending_lane(monkeypatch):
     async def scenario():
-        calls, displayed = [], []
+        socket = Socket()
+        transport = ResponsesSocket(socket)
+        reader = asyncio.create_task(transport.receive())
+        preview = asyncio.create_task(
+            transport.create(response_body("náhled"), "interim")
+        )
+        await asyncio.sleep(0)
+
+        async def broken_write(_raw):
+            raise ConnectionResetError()
+
+        monkeypatch.setattr(socket, "send", broken_write)
+        with pytest.raises(OpenAIUnavailable):
+            await transport.create(response_body("hotovo"), "final")
+        assert isinstance(transport.disconnected.result(), OpenAIUnavailable)
+        with pytest.raises(OpenAIUnavailable):
+            await asyncio.wait_for(preview, 1)
+        await socket.close()
+        await reader
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("already_done", [True, False], ids=["cached", "in-flight"])
+def test_identical_preview_reused_only_for_matching_final_in_same_segment(
+    already_done, monkeypatch, caplog
+):
+    now = 1.0
+    monkeypatch.setattr(google_audio, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(google_audio, "INTERIM_DEBOUNCE_SECONDS", 0)
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+
+    async def scenario():
+        calls, displayed, reports = [], [], []
         entered, release, previewed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-        class Translator:
-            interim_matches_final = True
-
-            async def translate(self, text, kind):
-                calls.append((text, kind))
-                entered.set()
-                await release.wait()
-                return {"en": "Yes", "ru": "Да"}
+        class Transport:
+            async def create(self, body, kind):
+                nonlocal now
+                calls.append((body["input"], kind))
+                if kind == "interim":
+                    entered.set()
+                    await release.wait()
+                    now += 0.375
+                else:
+                    now += 0.125
+                return response()
 
         async def emit(value):
+            nonlocal now
+            now += 1.0  # Time spent sending to the browser.
             displayed.append(value["type"])
             previewed.set()
 
-        actor = TranslationCoordinator(Translator(), emit)
-        task = asyncio.create_task(actor.run())
-        actor.submit("interim", "Ano")
-        await entered.wait()
-        if already_done:
+        async def report(value):
+            nonlocal now
+            now += 0.5
+            reports.append(value)
+
+        with diagnostics.session("web_speech"):
+            actor = TranslationCoordinator(
+                OpenAIPairTranslator(Transport(), DEFAULTS), emit, report
+            )
+            task = asyncio.create_task(actor.run())
+            actor.submit("interim", "Ano")
+            await asyncio.wait_for(entered.wait(), 1)
+            if already_done:
+                release.set()
+                await asyncio.wait_for(previewed.wait(), 1)
+            actor.submit("final", "Ano")
+            actor.submit("final", "Ano")
+            actor.close()
             release.set()
-            await previewed.wait()
-        actor.submit("final", "Ano")
-        actor.submit("final", "Ano")
-        actor.close()
-        release.set()
-        await asyncio.wait_for(task, 1)
+            await asyncio.wait_for(task, 1)
         assert calls == [("Ano", "interim"), ("Ano", "final")]
         assert displayed == (["interim"] if already_done else []) + ["final", "final"]
+        timings = [
+            (r["kind"], r["translation_ms"])
+            for r in reports
+            if r["stage"] == "translated"
+        ]
+        assert timings == ([("interim", 375)] if already_done else []) + [
+            ("final", 375),
+            ("final", 125),
+        ]
 
     asyncio.run(scenario())
+    records = diagnostic_records(caplog)
+    for event in ("translation_started", "translation_succeeded"):
+        assert [(r["kind"], r["work_id"]) for r in records if r["event"] == event] == [
+            ("interim", 1),
+            ("final", 3),
+        ]
+    assert [
+        r["translation_ms"] for r in records if r["event"] == "translation_succeeded"
+    ] == [
+        375,
+        125,
+    ]
+    assert [r["work_id"] for r in records if r["event"] == "translation_reused"] == [2]
+    summary = records[-1]
+    assert summary["interim_started"] == summary["interim_succeeded"] == 1
+    assert summary["final_started"] == summary["final_succeeded"] == 1
+    assert summary["final_received"] == 2 and summary["final_reused"] == 1
 
 
 def test_resampling_is_continuous_across_short_and_odd_sized_frames():
@@ -348,6 +530,29 @@ def test_realtime_disconnect_after_stop_with_unconfirmed_commit_is_visible():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("predecessor", [{}, {"previous_item_id": None}])
+def test_unlinked_commits_extend_the_known_chain_across_out_of_order_events(
+    predecessor,
+):
+    session = OpenAIAudioSession(Socket(), DEFAULTS)
+    session.submitted = 4
+    events = []
+    for item, fields in [
+        ("c", {"previous_item_id": "b"}),
+        ("a", predecessor),
+        ("b", predecessor),
+        ("d", predecessor),
+    ]:
+        events.extend(
+            session.events(
+                {"type": "input_audio_buffer.committed", "item_id": item, **fields}
+            )
+        )
+    for item in ("d", "c", "b", "a"):
+        events.extend(session.events(transcription(item, "completed", transcript=item)))
+    assert events == [("final", item) for item in "abcd"]
+
+
 def test_completed_item_reports_only_numeric_transcription_usage_once(monkeypatch):
     session = OpenAIAudioSession(Socket(), DEFAULTS)
     events = []
@@ -429,3 +634,258 @@ def test_openai_only_deployment_uses_both_routes_and_keeps_keys_private(monkeypa
                 {"type": "final", "en": "Short.", "ru": "Коротко."},
                 {"type": "ended"},
             ]
+
+
+class EndpointSocket(Socket):
+    """Acknowledge setup and let each endpoint test drive the provider messages."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests = asyncio.Queue()
+
+    async def send(self, raw):
+        await super().send(raw)
+        event = self.sent[-1]
+        if event["type"] == "session.update":
+            await self.inbound.put({"type": "session.updated"})
+        elif event.get("generate") is False:
+            await self.inbound.put(
+                {
+                    "type": "response.completed",
+                    "stream_id": event["stream_id"],
+                    "response": {"id": "seed"},
+                }
+            )
+        else:
+            await self.requests.put(event)
+
+    async def next_request(self, kind):
+        async with asyncio.timeout(1):
+            while True:
+                event = await self.requests.get()
+                if event["type"] == kind:
+                    return event
+
+
+@pytest.fixture
+def openai_endpoints(monkeypatch, settings_store):
+    speech, responses = EndpointSocket(), EndpointSocket()
+    settings = EndpointSettings(
+        segment_min_seconds=0.1, segment_target_seconds=0.1, segment_max_seconds=0.1
+    )
+    monkeypatch.setattr(settings_store, "load", lambda: (settings, 0))
+    monkeypatch.setattr(main, "CAPTION_PROVIDER", "openai")
+    monkeypatch.setattr(main, "OPENAI_TRANSLATION_TRANSPORT", "websocket")
+    monkeypatch.setattr(main, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+
+    @asynccontextmanager
+    async def connect(url, _key):
+        yield {
+            "wss://api.openai.com/v1/responses": responses,
+            "wss://api.openai.com/v1/realtime?intent=transcription": speech,
+        }[url]
+
+    monkeypatch.setattr(openai_translation, "openai_socket", connect)
+    monkeypatch.setattr(openai_audio, "openai_socket", connect)
+    return TestClient(main.app), speech, responses
+
+
+def next_message(ws):
+    while (message := ws.receive_json())["type"] == "telemetry":
+        pass
+    return message
+
+
+def terminal_messages(ws):
+    messages = []
+    with pytest.raises(WebSocketDisconnect) as closed:
+        while True:
+            messages.append(next_message(ws))
+    assert closed.value.code == 1011
+    return messages
+
+
+def commit_turns(ws, speech, items):
+    previous = None
+    for item in items:
+        ws.send_bytes(b"\x00\x20" * 1600)
+        ws.portal.call(speech.next_request, "input_audio_buffer.commit")
+        ws.portal.call(
+            speech.inbound.put,
+            {
+                "type": "input_audio_buffer.committed",
+                "item_id": item,
+                "previous_item_id": previous,
+            },
+        )
+        previous = item
+
+
+def transcription(item, kind, **data):
+    return {
+        "type": f"conversation.item.input_audio_transcription.{kind}",
+        "item_id": item,
+        **data,
+    }
+
+
+def reply_to_final(ws, responses, text):
+    request = ws.portal.call(responses.next_request, "response.create")
+    assert request["input"] == text and request["stream_id"].startswith("final_")
+    ws.portal.call(
+        responses.inbound.put,
+        {
+            "type": "response.completed",
+            "stream_id": request["stream_id"],
+            "response": response(en="EN " + text, ru="RU " + text),
+        },
+    )
+
+
+@pytest.mark.parametrize("path", ["audio", "transcript"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        ConnectionResetError(),
+        {"type": "error", "error": {"code": "server_error"}},
+        {
+            "type": "error",
+            "stream_id": "final_0",
+            "error": {"code": "previous_response_not_found"},
+        },
+    ],
+    ids=["idle-eof", "read-error", "connection-error", "lost-warmup"],
+)
+def test_responses_disconnect_stops_the_websocket_without_client_stop(
+    openai_endpoints, monkeypatch, path, failure
+):
+    client, speech, responses = openai_endpoints
+    # Bound the regression where a dead translation socket waits for the session limit.
+    monkeypatch.setattr(main, "_SESSION_MAX_SECONDS", 2)
+    release_close = asyncio.Event()
+    if path == "audio":
+        monkeypatch.setattr(speech, "close", release_close.wait)
+    with client.websocket_connect(
+        f"/ws/{path}", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        if path == "audio":
+            commit_turns(ws, speech, ["a"])
+        if failure is not None:
+            if path == "audio":
+                ws.portal.call(
+                    speech.inbound.put,
+                    transcription("a", "completed", transcript="Ano"),
+                )
+            else:
+                ws.send_json({"type": "final", "text": "Ano"})
+            assert (
+                ws.portal.call(responses.next_request, "response.create")["input"]
+                == "Ano"
+            )
+        ws.portal.call(responses.inbound.put, failure)
+        assert next_message(ws) == {
+            "type": "error",
+            "code": "openai_unavailable",
+            "recoverable": True,
+        }
+        if path == "audio":
+            ws.send_bytes(b"\x00\x40" * 1600)
+            ws.portal.call(release_close.set)
+        else:
+            ws.send_json({"type": "final", "text": "Pozdě"})
+        assert terminal_messages(ws) == []
+    assert sum(e["type"] == "input_audio_buffer.append" for e in speech.sent) == (
+        path == "audio"
+    )
+    creates = [e for e in responses.sent if e.get("generate") is not False]
+    assert [e["input"] for e in creates] == ([] if failure is None else ["Ano"])
+
+
+def test_responses_eof_while_stop_waits_for_audio_confirmation(openai_endpoints):
+    client, speech, responses = openai_endpoints
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        ws.send_bytes(bytes(3200))  # Silence has no natural commit before Stop.
+        ws.send_json({"type": "stop"})
+        ws.portal.call(speech.next_request, "input_audio_buffer.commit")
+        started = time.monotonic()
+        ws.portal.call(responses.close)
+        assert next_message(ws) == {
+            "type": "error",
+            "code": "openai_unavailable",
+            "recoverable": True,
+        }
+        assert time.monotonic() - started < 1
+        assert terminal_messages(ws) == []
+
+
+@pytest.mark.parametrize("successor", ["before-failure", "after-failure", "missing"])
+def test_failed_realtime_turn_preserves_its_successor_during_stop(
+    openai_endpoints, monkeypatch, successor
+):
+    client, speech, responses = openai_endpoints
+    monkeypatch.setattr(
+        main, "_FINAL_TRANSCRIPT_GRACE_SECONDS", 0.15 if successor == "missing" else 2
+    )
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        commit_turns(ws, speech, ["a", "b"])
+        if successor != "before-failure":
+            ws.send_json({"type": "stop"})
+        completed = transcription("b", "completed", transcript="Druhá.")
+        if successor == "before-failure":
+            ws.portal.call(speech.inbound.put, completed)
+            ws.portal.call(speech.inbound.put, completed)
+        ws.portal.call(speech.inbound.put, transcription("a", "failed"))
+        assert next_message(ws) == {"type": "interim_reset"}
+        if successor == "after-failure":
+            ws.portal.call(speech.inbound.put, completed)
+        if successor != "missing":
+            reply_to_final(ws, responses, "Druhá.")
+        messages = terminal_messages(ws)
+    expected = [{"type": "error", "code": "openai_unavailable", "recoverable": True}]
+    if successor != "missing":
+        expected.append({"type": "final", "en": "EN Druhá.", "ru": "RU Druhá."})
+    assert sorted(messages, key=lambda m: m["type"]) == expected
+
+
+@pytest.mark.parametrize(
+    "shutdown,code",
+    [("timeout", "transcription_incomplete"), ("eof", "openai_unavailable")],
+)
+def test_realtime_shutdown_preserves_only_confirmed_finals_in_commit_order(
+    openai_endpoints, monkeypatch, shutdown, code
+):
+    client, speech, responses = openai_endpoints
+    monkeypatch.setattr(main, "_FINAL_TRANSCRIPT_GRACE_SECONDS", 0.15)
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        commit_turns(ws, speech, ["a", "b", "c", "d"])
+        ws.send_json({"type": "stop"})
+        for event in (
+            transcription("a", "delta", delta="náhled"),
+            transcription("d", "completed", transcript="Znovu."),
+            transcription("orphan", "completed", transcript="Bez pořadí."),
+            transcription("c", "completed", transcript="Mezi."),
+            transcription("b", "completed", transcript="Znovu."),
+            transcription("d", "completed", transcript="Znovu."),
+        ):
+            ws.portal.call(speech.inbound.put, event)
+        if shutdown == "eof":
+            ws.portal.call(speech.close)
+        assert next_message(ws) == {"type": "error", "code": code, "recoverable": True}
+        texts = ["Znovu.", "Mezi.", "Znovu."]
+        for text in texts:
+            reply_to_final(ws, responses, text)
+        assert terminal_messages(ws) == [
+            {"type": "final", "en": "EN " + text, "ru": "RU " + text} for text in texts
+        ]

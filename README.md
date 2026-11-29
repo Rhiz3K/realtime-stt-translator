@@ -174,10 +174,12 @@ už přijaté finaly se dopřeloží. Zcela prázdná relace (žádný odeslaný
 přijatý přepis) skončí rovnou bez `activity_end` a bez varování. Rozhoduje
 skutečný vstup, nikoli zaokrouhlený čas `00:00` nebo detekce ticha.
 
-U neprázdné relace Stop není potvrzení poslední promluvy. Odeslání posledního `activity_end` má timeout
-2 s a server potom přijímá výsledky napříč všemi tahy až 5 s, nikoli pouze do
-prvního finalu. `generation_complete` slouží jen k oddělení průběžných úseků,
-nikdy nepotvrzuje kompletní zpracování celého streamu při Stop.
+Při Stop nebo dosažení limitu server uzavře příjem nového audia a odešle
+již přijaté rámce v původním pořadí. Selhání zápisu oznámí jako
+`transcription_incomplete`. Poslední `activity_end` má na odeslání 2 s.
+Pokud poslední rámec uzavřel úsek už při řeči, server rovnou přijímá zbývající
+výsledky napříč všemi tahy po dobu až 5 s. Potvrzení `generation_complete`
+potřebuje před otevřením dalšího úseku.
 [Live Transcribe](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe)
 nedokumentuje potvrzení zpracování všech odeslaných vzorků. Pokud Google po Stop
 spojení sám řádně neukončí, aplikace po uplynutí této lhůty ohlásí
@@ -267,11 +269,15 @@ Záložní mikrofon posílá stejné 16kHz PCM jako v režimu Google. Server jej
 průběžně převzorkuje na 24 kHz pro `gpt-live-transcribe`, s českým jazykem a
 nízkým zpožděním. Na hranici úseku nebo při Stop potvrdí zbývající audio.
 Finální text přiřadí podle `item_id` a předá ho k překladu v pořadí řeči.
+Pokud některý úsek selže, aplikace ohlásí chybu a doručí i pozdější potvrzené
+věty, jejichž pořadí poskytovatel určil.
 [Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
 
 Pro měření trvalého spojení nastavte `OPENAI_TRANSLATION_TRANSPORT=websocket`.
 Při Start se připraví společné instrukce pomocí `generate: false`. Náhledy a
 finaly používají odlišná `stream_id` a navazují na stejný přípravný požadavek.
+Při ztrátě překladového spojení server ukončí také příjem audia. Novou relaci
+lze spustit tlačítkem Start.
 [Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
 
 Stejných osm česky namluvených vět ze sady FLEURS lze v Chromiu přehrát přes
@@ -344,6 +350,9 @@ Každá relace má náhodné serverové `session_id`, každý vybraný překlad 
 - `translation_attempt_failed`, `translation_retry`: jednotlivé pokusy,
   HTTP status (např. 429/503), timeout nebo validace JSON. U neplatné odpovědi
   se může objevit bezpečný `finish_reason`, např. `MAX_TOKENS`.
+- `translation_reused` označuje final, který převzal ověřený překlad náhledu.
+  Souhrn ho vykáže v `final_reused`. Doba požadavku a čekání ve frontě se
+  započítají jednou u překladu, který poskytovatel skutečně zpracoval.
 - `session_error`: stejný bezpečný chybový kód jako v prohlížeči. Závěrečný
   `session_close` obsahuje počty přijatých, spuštěných, úspěšných, neúspěšných
   a zrušených překladů i retry. `completed` znamená dokončené ukončení relace,
@@ -351,10 +360,11 @@ Každá relace má náhodné serverové `session_id`, každý vybraný překlad 
 
 `first_transcript_ms_since_session` měří čas od otevření serverové relace.
 Audio záloha měří `first_stt_ms` od prvního rámce do přepisu a v `audio_bytes`
-počítá bajty předávané poskytovateli. Na textové cestě je počet bajtů nula.
+počítá bajty rámců s dokončeným odesláním poskytovateli. Na textové cestě je počet bajtů nula.
 `translation_ms` u finalu zahrnuje i případné opakování. Čas odeslání do
 WebSocketu je v serverovém logu, vykreslení lze měřit v prohlížeči.
 `provider_usage` obsahuje počty tokenů, pokud je překladový poskytovatel vrátí.
+U Gemini výstup zahrnuje i nahlášené tokeny uvažování.
 Při zrušení nebo výpadku může být požadavek účtovaný i bez počítadel.
 
 Logy neobsahují přepisy, překlady, audio, cookies, klíče, celé providerové

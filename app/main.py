@@ -131,6 +131,8 @@ _BROWSER_SEND_TIMEOUT_SECONDS = 5.0
 _AUDIO_IDLE_SECONDS = 30.0
 _AUDIO_BYTES_PER_SECOND = 16_000 * 2
 _AUDIO_BURST_BYTES = _AUDIO_BYTES_PER_SECOND * 2
+_MAX_QUEUED_AUDIO_FRAMES = 32
+_MAX_QUEUED_AUDIO_SECONDS = _MAX_QUEUED_AUDIO_FRAMES * MAX_AUDIO_CHUNK_BYTES / _AUDIO_BYTES_PER_SECOND
 _MAX_CONCURRENT_AUDIO_SESSIONS = 4
 _audio_session_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_AUDIO_SESSIONS)
 
@@ -143,6 +145,7 @@ def _final_drain_seconds(settings: EndpointSettings) -> float:
 def _shutdown_timeout_seconds(settings: EndpointSettings) -> float:
     return (
         _AUDIO_SEND_TIMEOUT_SECONDS * 2
+        + _MAX_QUEUED_AUDIO_SECONDS
         + _FINAL_TRANSCRIPT_GRACE_SECONDS
         + _CONNECTION_CLOSE_TIMEOUT_SECONDS
         + _final_drain_seconds(settings)
@@ -651,23 +654,81 @@ async def _connect_google_live(async_client: object, settings: EndpointSettings 
             diagnostics.event("upstream_close_failed", **diagnostics.error_fields(exc))
 
 
+class _AudioInputBuffer:
+    """Close admission at Stop and drain every accepted frame before ending input."""
+
+    def __init__(self, session):
+        self.session = session
+        self.frames: asyncio.Queue[bytes | None] = asyncio.Queue(_MAX_QUEUED_AUDIO_FRAMES + 1)
+        self.closed = False
+        self.aborted = False
+        self.idle = False
+        self.drained = asyncio.Event()
+        self.failure: Exception | None = None
+
+    def put(self, audio: bytes) -> None:
+        if self.frames.qsize() >= _MAX_QUEUED_AUDIO_FRAMES:
+            raise _ClientProtocolError(1013, "Audio forwarding backlog", "audio_backpressure")
+        self.frames.put_nowait(audio)
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.frames.put_nowait(None)  # Reserve one slot for Stop.
+        self._release_last_boundary()
+
+    def _release_last_boundary(self) -> None:
+        if (
+            self.closed
+            and self.frames.qsize() == 1
+            and isinstance(self.session, GoogleAudioSession)
+        ):
+            self.session.finish_after_current_frame()
+
+    async def forward(
+        self, send_lock: asyncio.Lock, coordinator: TranslationCoordinator | None
+    ) -> None:
+        limiter = _AudioRateLimiter()
+        try:
+            while (audio := await self.frames.get()) is not None:
+                self._release_last_boundary()
+                async with send_lock:
+                    await limiter.pace(len(audio))
+                    if self.aborted or (
+                        coordinator is not None and coordinator.connection_error() is not None
+                    ):
+                        return
+                    if coordinator is not None:
+                        coordinator.note_audio()
+                    await asyncio.wait_for(
+                        self.session.send_audio(audio), _AUDIO_SEND_TIMEOUT_SECONDS
+                    )
+                    diagnostics.count("audio_bytes", len(audio))
+        except Exception as exc:
+            self.failure = exc
+            raise
+        finally:
+            self.drained.set()
+
+
 async def _receive_browser_audio(
     websocket: WebSocket,
     audio_session: object,
     stop_requested: asyncio.Event,
     send_lock: asyncio.Lock,
     coordinator: TranslationCoordinator | None = None,
+    buffer: _AudioInputBuffer | None = None,
 ) -> None:
     """Keep up to 32 frames (3.2 s) while the upstream transport catches up."""
-    frames: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=33)
+    buffer = buffer or _AudioInputBuffer(audio_session)
 
     async def receive():
-        client_stopped = False
         while True:
             try:
                 timeout = (
                     None
-                    if client_stopped or stop_requested.is_set()
+                    if buffer.closed or stop_requested.is_set()
                     else _AUDIO_IDLE_SECONDS
                 )
                 async with asyncio.timeout(timeout):
@@ -675,13 +736,14 @@ async def _receive_browser_audio(
             except TimeoutError:
                 if stop_requested.is_set():
                     continue
-                raise _ClientProtocolError(
-                    1001, "Audio input stopped", "audio_idle"
-                ) from None
+                buffer.idle = True
+                buffer.close()
+                stop_requested.set()
+                continue
             if message["type"] == "websocket.disconnect":
                 diagnostics.disconnect(message.get("code"))
                 return
-            if client_stopped or stop_requested.is_set():
+            if buffer.closed or stop_requested.is_set():
                 continue
             audio = message.get("bytes")
             if audio is not None:
@@ -693,11 +755,7 @@ async def _receive_browser_audio(
                     raise _ClientProtocolError(
                         1009, "Audio frame too large", "audio_too_large"
                     )
-                if frames.qsize() >= frames.maxsize - 1:
-                    raise _ClientProtocolError(
-                        1013, "Audio forwarding backlog", "audio_backpressure"
-                    )
-                frames.put_nowait(audio)
+                buffer.put(audio)
                 continue
             raw = message.get("text")
             try:
@@ -713,36 +771,20 @@ async def _receive_browser_audio(
                     1003, "Unsupported client message", "invalid_message"
                 )
             diagnostics.stop_requested()
-            client_stopped = True
-            frames.put_nowait(
-                None
-            )  # The reserved slot orders Stop after all accepted PCM.
-
-    async def forward():
-        limiter = _AudioRateLimiter()
-        while (audio := await frames.get()) is not None:
-            async with send_lock:
-                if stop_requested.is_set():
-                    return
-                await limiter.pace(len(audio))
-                if coordinator is not None:
-                    coordinator.note_audio()
-                diagnostics.count("audio_bytes", len(audio))
-                await asyncio.wait_for(
-                    audio_session.send_audio(audio), _AUDIO_SEND_TIMEOUT_SECONDS
-                )
-        stop_requested.set()
+            buffer.close()
+            stop_requested.set()
 
     reader = asyncio.create_task(receive())
-    writer = asyncio.create_task(forward())
+    writer = asyncio.create_task(buffer.forward(send_lock, coordinator))
     try:
         done, _ = await asyncio.wait(
             {reader, writer}, return_when=asyncio.FIRST_COMPLETED
         )
+        if writer in done:
+            writer.result()
         if reader in done:
             reader.result()
             return
-        writer.result()
         await reader
     finally:
         await _cancel_tasks(reader, writer)
@@ -833,42 +875,76 @@ async def _finish_audio_session(
     translation_task: asyncio.Task[None],
     send_lock: asyncio.Lock,
     terminal_error: Exception | None,
+    buffer: _AudioInputBuffer,
 ) -> None:
     # A genuinely empty connection has nothing to flush. Google can keep the
     # live transport open after activity_end, so waiting for EOF here would
     # turn an immediate Start/Stop into a false incomplete-transcription error.
     # note_audio() happens before sending, including sends that stall/fail.
+    reported_error = None
+    if buffer.idle and terminal_error is None:
+        reported_error = await _report_terminal_error(
+            sender, _ClientProtocolError(1001, "Audio input stopped", "audio_idle")
+        )
+    if terminal_error is None:
+        try:
+            # The queue holds at most 3.2 s of PCM plus one in-flight upstream send.
+            await asyncio.wait_for(
+                buffer.drained.wait(), _MAX_QUEUED_AUDIO_SECONDS + _AUDIO_SEND_TIMEOUT_SECONDS
+            )
+        except TimeoutError:
+            buffer.aborted = True
+            terminal_error = _TranscriptionIncomplete()
+    terminal_error = terminal_error or coordinator.connection_error()
+    if buffer.failure is not None:
+        terminal_error = terminal_error or _TranscriptionIncomplete()
     if terminal_error is None and coordinator.has_input:
         try:
             await asyncio.wait_for(
                 _end_audio_input(audio_session, send_lock),
                 timeout=_AUDIO_SEND_TIMEOUT_SECONDS,
             )
-            try:
-                # The OpenAI reader exits after every committed item is confirmed.
-                # Google Live Transcribe requires a clean EOF across all turns.
-                await asyncio.wait_for(
-                    asyncio.shield(upstream_task),
-                    timeout=_FINAL_TRANSCRIPT_GRACE_SECONDS,
-                )
-            except asyncio.TimeoutError as exc:
-                raise _TranscriptionIncomplete() from exc
+            # OpenAI confirms all items. Google requires a clean EOF across all turns.
+            watched = {upstream_task}
+            if coordinator.disconnected is not None:
+                watched.add(coordinator.disconnected)
+            done, _ = await asyncio.wait(
+                watched,
+                timeout=_FINAL_TRANSCRIPT_GRACE_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if upstream_task in done:
+                upstream_task.result()
+            elif (error := coordinator.connection_error()) is not None:
+                raise error
+            else:
+                raise _TranscriptionIncomplete()
         except Exception as exc:
             terminal_error = exc
 
     await _cancel_tasks(upstream_task)
-    # Close before any network await, so speculative work cannot be emitted
-    # after a terminal error, while every accepted final remains in the FIFO.
-    coordinator.close()
-    reported_error = (
-        await _report_terminal_error(sender, terminal_error)
-        if terminal_error is not None
-        else None
-    )
+    if isinstance(terminal_error, _TranscriptionIncomplete) and getattr(
+        audio_session, "item_failed", False
+    ):
+        # An ordered transcription failure preceded the missing Stop confirmation.
+        terminal_error = OpenAIUnavailable()
+    drain_confirmed = getattr(audio_session, "drain_confirmed_finals", None)
+    confirmed_tail = ()
+    if terminal_error is not None and drain_confirmed is not None:
+        confirmed_tail = tuple(drain_confirmed())
+        if confirmed_tail:
+            coordinator.clear_interim()
+    coordinator.stop_previews()
+    if reported_error is None and terminal_error is not None:
+        reported_error = await _report_terminal_error(sender, terminal_error)
     await _close_audio_session(audio_session)
+    for text in confirmed_tail:
+        await coordinator.accept_confirmed_tail(text)
     await _drain_translations(coordinator, translation_task)
     if reported_error is not None:
         raise reported_error from None
+    if (error := coordinator.connection_error()) is not None:
+        raise await _report_terminal_error(sender, error)
 
 
 @asynccontextmanager
@@ -906,11 +982,19 @@ async def _session_providers(settings: EndpointSettings, *, audio: bool):
 async def _receive_openai_transcripts(
     session, coordinator: TranslationCoordinator, stop_requested: asyncio.Event
 ) -> None:
+    failed = False
     async for kind, text in session.transcripts():
-        if kind == "interim" and not text:
+        if kind == "failed":
+            # A failed predecessor is a gap, not a reason to lose later committed items.
+            failed = True
+            stop_requested.set()
+            await coordinator.withdraw()
+        elif kind == "interim" and not text:
             await coordinator.withdraw()
         elif kind == "final" or not stop_requested.is_set():
             coordinator.submit(kind, text)
+    if failed:
+        raise OpenAIUnavailable()
 
 
 async def _serve_audio_session(
@@ -943,6 +1027,7 @@ async def _run_audio_session(
         stop_requested = asyncio.Event()
         send_lock = asyncio.Lock()
         provider_limit = asyncio.Event()
+        buffer = _AudioInputBuffer(audio_session)
 
         async def wait_limit() -> None:
             with suppress(TimeoutError):
@@ -960,24 +1045,27 @@ async def _run_audio_session(
         upstream_task = asyncio.create_task(receive)
         browser_task = asyncio.create_task(
             _receive_browser_audio(
-                websocket, audio_session, stop_requested, send_lock, coordinator
+                websocket, audio_session, stop_requested, send_lock, coordinator, buffer
             )
         )
         limit_task = asyncio.create_task(wait_limit())
         stop_task = asyncio.create_task(stop_requested.wait())
 
         await sender.send({"type": "ready"})
-        done, _ = await asyncio.wait(
-            {browser_task, upstream_task, translation_task, limit_task, stop_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        watched = {browser_task, upstream_task, translation_task, limit_task, stop_task}
+        if coordinator.disconnected is not None:
+            watched.add(coordinator.disconnected)
+        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
 
-        terminal_error: Exception | None = None
+        terminal_error = coordinator.connection_error()
         if browser_task in done:
             try:
                 browser_task.result()
             except Exception as exc:
-                terminal_error = exc
+                if exc is buffer.failure and (stop_requested.is_set() or limit_task in done):
+                    terminal_error = terminal_error or _TranscriptionIncomplete()
+                else:
+                    terminal_error = terminal_error or exc
                 # The original reader has finished. This is now the sole
                 # reader, including throughout finalization and drain.
                 browser_task = asyncio.create_task(_watch_browser_disconnect(websocket))
@@ -1005,11 +1093,18 @@ async def _run_audio_session(
                     )
 
         stop_requested.set()
+        buffer.aborted = terminal_error is not None
+        buffer.close()
         if limit_task in done or provider_limit.is_set():
             await sender.send(
                 {"type": "error", "code": "session_limit", "recoverable": True}
             )
         await _cancel_tasks(limit_task, stop_task)
+        # Realtime STT can also hold one bounded window of completed items
+        # behind a missing predecessor. Each still needs its translation time.
+        shutdown_budget = _shutdown_timeout_seconds(settings)
+        if CAPTION_PROVIDER == "openai":
+            shutdown_budget += _final_drain_seconds(settings)
         finish_task = asyncio.create_task(
             asyncio.wait_for(
                 _finish_audio_session(
@@ -1020,8 +1115,9 @@ async def _run_audio_session(
                     translation_task,
                     send_lock,
                     terminal_error,
+                    buffer,
                 ),
-                timeout=_shutdown_timeout_seconds(settings),
+                timeout=shutdown_budget,
             )
         )
         done, _ = await asyncio.wait(
@@ -1139,6 +1235,8 @@ async def _finish_transcript_session(
     await _drain_translations(coordinator, translation_task)
     if reported:
         raise reported
+    if (error := coordinator.connection_error()) is not None:
+        raise await _report_terminal_error(sender, error)
 
 
 async def _serve_transcript_session(
@@ -1166,11 +1264,11 @@ async def _run_transcript_session(
     finish_task = None
     try:
         await sender.send({"type": "ready"})
-        done, _ = await asyncio.wait(
-            {browser_task, translation_task, limit_task, stop_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        terminal_error = None
+        watched = {browser_task, translation_task, limit_task, stop_task}
+        if coordinator.disconnected is not None:
+            watched.add(coordinator.disconnected)
+        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        terminal_error = coordinator.connection_error()
         if browser_task in done:
             try:
                 browser_task.result()
