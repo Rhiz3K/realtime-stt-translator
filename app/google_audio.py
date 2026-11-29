@@ -1,7 +1,6 @@
-"""Fixed Google audio-to-transcript-to-translation pipeline.
+"""Google audio transcription and paired translation with fixed models.
 
-The public application deliberately exposes no model, language, or buffering
-settings.  This module is the one place where those cost/quality decisions live.
+Each session uses a snapshot of the administrator's endpoint settings.
 """
 
 from __future__ import annotations
@@ -18,6 +17,7 @@ from typing import Awaitable, Callable, Literal, TypedDict
 from google.genai import types
 
 from app import diagnostics
+from app.endpoint_settings import DEFAULTS, EndpointSettings
 
 
 TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live"
@@ -31,14 +31,9 @@ AUDIO_MIME_TYPE = "audio/pcm;rate=16000"
 # frame on Stop.  Accepting larger frames would let a modified client purchase
 # Google audio time faster than wall-clock time.
 MAX_AUDIO_CHUNK_BYTES = 3_200
-MAX_TRANSCRIPT_CHARS = 12_000
+MAX_TRANSCRIPT_CHARS = DEFAULTS.max_transcript_chars
 MAX_FINAL_BACKLOG = 32
 
-# Fixed endpointing: prefer a pause, but don't repeatedly translate an
-# ever-growing paragraph when a speaker (or background music) never goes quiet.
-SEGMENT_MIN_SECONDS = 2.0
-SEGMENT_TARGET_SECONDS = 6.0
-SEGMENT_MAX_SECONDS = 12.0
 # Do not reopen a manual activity while Google is still finalizing it. This
 # acknowledgement gates the next activity only, never confirms a stream flush.
 TURN_FINALIZATION_TIMEOUT_SECONDS = 1.0
@@ -48,8 +43,6 @@ TURN_FINALIZATION_TIMEOUT_SECONDS = 1.0
 # roughly once per second.  Finals always pre-empt this delay.
 INTERIM_DEBOUNCE_SECONDS = 0.35
 INTERIM_MIN_INTERVAL_SECONDS = 0.90
-INTERIM_TIMEOUT_SECONDS = 6.0
-FINAL_TIMEOUT_SECONDS = 15.0
 
 
 class TranslationPair(TypedDict):
@@ -130,7 +123,8 @@ class AudioSegmenter:
     Count samples rather than wall time so jitter cannot create extra turns.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, settings: EndpointSettings = DEFAULTS) -> None:
+        self._settings = settings
         self._elapsed = 0.0
         self._quiet = 0.0
         self._envelope = 0.0
@@ -152,9 +146,10 @@ class AudioSegmenter:
             return False
         self._elapsed += duration
         self._quiet = self._quiet + duration if quiet else 0.0
-        pause = 0.2 if self._elapsed >= SEGMENT_TARGET_SECONDS else 0.4
-        if self._elapsed + 1e-9 >= SEGMENT_MAX_SECONDS or (
-            self._elapsed >= SEGMENT_MIN_SECONDS and self._quiet + 1e-9 >= pause
+        pause = 0.2 if self._elapsed >= self._settings.segment_target_seconds else 0.4
+        if self._elapsed + 1e-9 >= self._settings.segment_max_seconds or (
+            self._elapsed >= self._settings.segment_min_seconds
+            and self._quiet + 1e-9 >= pause
         ):
             self._elapsed = self._quiet = 0.0
             self._active = False
@@ -171,9 +166,9 @@ class GoogleAudioSession:
     instead of silently accumulating one long turn or losing live previews.
     """
 
-    def __init__(self, session: object) -> None:
+    def __init__(self, session: object, settings: EndpointSettings = DEFAULTS) -> None:
         self._session = session
-        self._segmenter = AudioSegmenter()
+        self._segmenter = AudioSegmenter(settings)
         self._activity_open = False
         self._turn_done = asyncio.Event()
         self._boundary_failed = False
@@ -250,8 +245,9 @@ def transcript_from_message(message: object) -> tuple[TranscriptKind, str] | Non
 class GeminiPairTranslator:
     """Translate a Czech transcript into EN and RU in one structured call."""
 
-    def __init__(self, async_client: object) -> None:
+    def __init__(self, async_client: object, settings: EndpointSettings = DEFAULTS) -> None:
         self._client = async_client
+        self._settings = settings
 
     async def translate(self, text: str, kind: TranscriptKind) -> TranslationPair:
         model = (
@@ -280,11 +276,7 @@ class GeminiPairTranslator:
                         contents=text,
                         config=config,
                     ),
-                    timeout=(
-                        FINAL_TIMEOUT_SECONDS
-                        if kind == "final"
-                        else INTERIM_TIMEOUT_SECONDS
-                    ),
+                    timeout=self._settings.translation_timeout(kind),
                 )
                 return self._parse_response(response)
             except asyncio.CancelledError:
@@ -430,7 +422,10 @@ class TranslationCoordinator:
         translator: GeminiPairTranslator,
         emit: EmitJson,
         report: EmitJson | None = None,
+        *,
+        settings: EndpointSettings = DEFAULTS,
     ) -> None:
+        self.settings = settings
         self._translator = translator
         self._emit = emit
         self._report = report
@@ -583,14 +578,7 @@ class TranslationCoordinator:
                 model=FINAL_TRANSLATION_MODEL
                 if work.kind == "final"
                 else INTERIM_TRANSLATION_MODEL,
-                timeout_ms=round(
-                    1000
-                    * (
-                        FINAL_TIMEOUT_SECONDS
-                        if work.kind == "final"
-                        else INTERIM_TIMEOUT_SECONDS
-                    )
-                ),
+                timeout_ms=round(1000 * self.settings.translation_timeout(work.kind)),
                 queue_ms=queue_ms,
                 pending_finals=self._queue.pending_finals,
             )

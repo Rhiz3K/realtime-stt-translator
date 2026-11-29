@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block head %}<link rel="stylesheet" href="/static/admin.css">{% endblock %}
+{% block body %}
+<a class="admin-skip" href="#admin-content">Přejít na obsah</a>
+<div class="shell admin-shell">
+  <nav class="admin-nav" aria-label="Navigace administrace">
+    <a href="/">Živý překlad</a><span aria-hidden="true">/</span>
+    {% block crumb %}<span aria-current="page">Administrace</span>{% endblock %}
+  </nav>
+  <main id="admin-content">{% block content %}{% endblock %}</main>
+</div>
+{% endblock %}

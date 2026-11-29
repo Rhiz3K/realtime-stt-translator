@@ -40,7 +40,8 @@ configuration messages to either WebSocket protocol.
 ## Layout
 
 - `app/main.py`: auth, security headers, health and protected audio/transcript WS.
-- `app/google_audio.py`: fixed Google models/configuration and cost-aware actor.
+- `app/google_audio.py`: fixed Google models and cost-aware actor.
+- `app/admin.py`, `app/endpoint_settings.py`: administrator endpoint catalog and persisted session settings.
 - `app/diagnostics.py`: allowlisted, content-free server session/request logs.
 - `app/static/pcm-worklet.js`: fixed 100 ms PCM16 capture/resampling.
 - `app/templates/index.html`: page composed from `components/` Jinja macros.
@@ -98,13 +99,13 @@ Keep edits local; if available, `ruff check .` and `ruff format .` are suitable.
   repeatedly for a continuous session.
 - Fixed manual endpointing (user-approved replacement of hybrid VAD) sends
   `activity_start` before the first PCM, and `activity_end` at acoustic pauses
-  or a 12-second audio bound. Automatic Google VAD is disabled; keep
+  or the session's configured audio bound (12 seconds by default). Automatic Google VAD is disabled; keep
   NO_INTERRUPTION. Await `generation_complete` before starting the next
   activity, bounded to 1 second; on timeout stop visibly, never reopen silently.
   All PCM stays ordered and unchanged, including leading silence/prefixes.
   The generation acknowledgement gates the next activity only, never proves
   completion of the whole stream. Never promote an interim to a final.
-  Keep thresholds in code, never browser settings or env vars.
+  Load the administrator's validated thresholds once per session. Keep them out of client messages.
 - Google backup Stop must not treat the first final or turn completion as a stream flush.
   Keep receiving until upstream EOF or the bounded deadline; a timeout emits
   `transcription_incomplete`, never a successful `ended`.

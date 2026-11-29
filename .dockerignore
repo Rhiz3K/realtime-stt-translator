@@ -19,3 +19,4 @@ requirements-dev.txt
 *.md
 .dockerignore
 Dockerfile
+/data/

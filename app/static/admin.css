@@ -1,0 +1,33 @@
+.admin-shell { max-width: 1040px; }
+.admin-shell a { color: var(--accent); text-underline-offset: .2em; }
+.admin-shell a:focus-visible, .admin-skip:focus { outline: 3px solid var(--accent); outline-offset: 3px; }
+.admin-skip { position: absolute; left: 1rem; top: -5rem; z-index: 1; }
+.admin-skip:focus { top: 1rem; padding: .5rem 1rem; background: var(--surface); }
+.admin-nav { display: flex; gap: .8rem; align-items: center; margin-bottom: 2rem; color: var(--muted); font-size: .95rem; }
+.admin-shell h1 { margin-bottom: 1.5rem; font-size: clamp(2rem, 5vw, 3.4rem); }
+.admin-table-wrap { overflow: auto; }
+.endpoint-table { width: 100%; border-collapse: collapse; text-align: left; }
+.endpoint-table th, .endpoint-table td { padding: .9rem 1.1rem; }
+.endpoint-table thead { background: var(--surface-raised); color: var(--muted); font-size: .85rem; }
+.endpoint-table tbody tr { border-top: 1px solid var(--line); }
+.endpoint-table tbody tr:hover { background: var(--surface-raised); }
+.endpoint-table code, .endpoint-heading code { overflow-wrap: anywhere; }
+.endpoint-heading { max-width: 76ch; margin-bottom: 2rem; }
+.endpoint-heading h1 { margin-bottom: .75rem; }
+.endpoint-heading p { margin-bottom: .4rem; }
+.method { font-size: .55em; color: var(--muted); vertical-align: middle; }
+.settings-panel { padding: clamp(1rem, 3vw, 2rem); }
+.settings-panel h2 { margin-bottom: .25rem; }
+.setting { display: grid; grid-template-columns: 1.2fr 1fr; gap: 1.5rem; padding: 1.25rem 0; border-top: 1px solid var(--line); }
+.setting label { font-weight: 700; }
+.setting p { margin: .25rem 0; }
+.setting small { display: block; margin-top: .35rem; color: var(--muted); }
+.number-field { display: flex; align-items: center; gap: .6rem; }
+.number-field input { width: 9rem; max-width: 100%; padding: .6rem; border: 1px solid var(--line); border-radius: var(--radius-small); background: var(--surface-strong); color: var(--text); }
+.number-field input[aria-invalid] { border-color: var(--danger); }
+.field-error { color: var(--danger); }
+.admin-notice, .read-only { padding: .8rem 1rem; border-left: 3px solid var(--accent); background: var(--surface-raised); }
+@media (max-width: 680px) {
+  .setting { grid-template-columns: 1fr; gap: .6rem; }
+  .endpoint-table th, .endpoint-table td { padding: .65rem .45rem; font-size: .88rem; }
+}

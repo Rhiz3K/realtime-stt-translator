@@ -15,6 +15,7 @@
   </div>
   <div class="toolbar__actions">
     <div class="button-group" role="group" aria-label="Ovládání stránky">
+      {% if admin_enabled %}<a class="ui-button" href="/admin/">Administrace</a>{% endif %}
       {{ icon_button('compact-toggle', 'Sbalit horní lištu', 'compact') }}
       {{ icon_button('fullscreen-toggle', 'Celá obrazovka', 'fullscreen') }}
       {{ icon_button('theme-toggle', 'Přepnout barevný motiv', 'theme') }}

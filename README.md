@@ -116,7 +116,7 @@ Prezentační JavaScript je oddělený od životního cyklu audia.
 Google automatické VAD je vypnuté. Začátky a konce úseků řídí server přes
 `activity_start` / `activity_end`, bez přerušování rozpracovaných odpovědí
 novým audiem (`NO_INTERRUPTION`). Nejde o ruční tlačítko ani novou volbu v UI.
-Server používá levné dělení z energie PCM: po alespoň 2 s
+Server dělí řeč podle energie PCM. Ve výchozím nastavení po alespoň 2 s
 řeči upřednostní 400ms pauzu, po 6 s stačí 200ms pauza. Nejpozději po 12 s
 souvislého vstupu odešle `activity_end`, aby nezůstával jeden stále
 rostoucí přepis. V hlučném nebo nepřerušovaném vstupu může tento pevný limit
@@ -228,13 +228,14 @@ mikrofonu HTTPS.
 
 ## Konfigurace
 
-STT a překlad nemají žádné konfigurovatelné volby. Podporované proměnné jsou
-pouze přístupové a provozní:
+Proměnné prostředí určují přístup k aplikaci a umístění provozního nastavení.
 
 | Proměnná | Výchozí hodnota | Význam |
 |---|---|---|
 | `GEMINI_API_KEY` | — | Povinný serverový Google Gemini API klíč. |
 | `APP_PASSWORD` | — | Heslo aplikace, pokud je přihlášení zapnuté. |
+| `ADMIN_PASSWORD` | — | Samostatné heslo pro správce endpointů. Prázdná hodnota vypne administraci. |
+| `ENDPOINT_SETTINGS_PATH` | `data/endpoint-settings.sqlite3` v projektu | Cesta k databázi nastavení. V Dockeru je výchozí adresář `/app/data`. |
 | `AUTH_ENABLED` | `true` | `false` použijte jen za důvěryhodnou autentizační proxy. |
 | `AUTH_SECRET` | `APP_PASSWORD` | HMAC podpis cookies; v produkci použijte samostatný náhodný secret. |
 | `AUTH_COOKIE_NAME` | `translator_auth` | Název autentizační cookie. |
@@ -243,6 +244,14 @@ pouze přístupové a provozní:
 | `ALLOWED_ORIGINS` | stejný host | Volitelný seznam přesných WebSocket originů oddělený čárkou. |
 | `PORT` | `8000` | Port použitý Docker startovacím příkazem. |
 | `FORWARDED_ALLOW_IPS` | Uvicorn default | Důvěryhodné proxy pro `X-Forwarded-*`. |
+
+### Administrace endpointů
+
+Nastavte samostatné náhodné `ADMIN_PASSWORD` odlišné od `APP_PASSWORD` a restartujte aplikaci. Odkaz **Administrace** v horní liště otevře `/admin`. V přihlašovacím dialogu prohlížeče zadejte uživatele `admin` a heslo správce. V produkci používejte HTTPS. Administrace vyžaduje vlastní ověření i při vypnutém přihlašování do překladače.
+
+V detailu `/ws/transcript` lze nastavit maximální délku přepisu. Detail `/ws/audio` nabízí minimální, cílovou a maximální délku úseku. Časové limity průběžných a finálních překladů jsou společné pro oba endpointy. Nová relace načte uložené hodnoty při otevření. Běžící relace dokončí překlad s nastavením, se kterým začala.
+
+V Coolify připojte zapisovatelný trvalý svazek do `/app/data`, aby SQLite databáze přežila výměnu kontejneru při nasazení. První uložení vytvoří databázi. Dokud správce nic neuloží, aplikace používá výchozí hodnoty.
 
 ## WebSocket protokol
 

@@ -11,6 +11,7 @@ from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 
 from app import google_audio, main
+from app.endpoint_settings import EndpointSettings
 
 
 def _receive_app_message(websocket):
@@ -777,7 +778,7 @@ def test_ws_forwards_pcm_and_emits_atomic_interim_and_final(google_client):
 def test_manual_boundaries_preserve_pcm_order_and_bound_marker_send(
     monkeypatch, endpoint_hangs
 ):
-    monkeypatch.setattr(google_audio, "SEGMENT_MAX_SECONDS", 0.2)
+    settings = EndpointSettings(segment_min_seconds=0.1, segment_target_seconds=0.2, segment_max_seconds=0.2)
     monkeypatch.setattr(main, "_GOOGLE_SEND_TIMEOUT_SECONDS", 0.01)
     frames = [b"\x40\x1f" * 1600 for _ in range(4)]
 
@@ -810,7 +811,7 @@ def test_manual_boundaries_preserve_pcm_order_and_bound_marker_send(
             async def receive(self):
                 yield await self.messages.get()
 
-        google = main.GoogleAudioSession(Google())
+        google = main.GoogleAudioSession(Google(), settings)
 
         async def read():
             while True:
@@ -841,10 +842,10 @@ def test_manual_boundaries_preserve_pcm_order_and_bound_marker_send(
 
 
 def test_missing_generation_ack_stops_visibly_and_keeps_accepted_final(
-    google_client, monkeypatch
+    google_client, monkeypatch, settings_store
 ):
     client, fake = google_client
-    monkeypatch.setattr(google_audio, "SEGMENT_MAX_SECONDS", 0.1)
+    settings_store.save({"segment_min_seconds": "0.1", "segment_target_seconds": "0.1", "segment_max_seconds": "0.1"}, revision=0)
     monkeypatch.setattr(google_audio, "TURN_FINALIZATION_TIMEOUT_SECONDS", 0.05)
 
     class NoGenerationAck(FakeGoogleSession):
@@ -1226,7 +1227,7 @@ def test_empty_session_finishes_without_stream_end_or_false_warning(
     # Waiting for the upstream in this test would exceed the whole shutdown
     # budget. No audio means there is genuinely no tail to confirm.
     monkeypatch.setattr(main, "_FINAL_TRANSCRIPT_GRACE_SECONDS", 60)
-    monkeypatch.setattr(main, "_SHUTDOWN_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(main, "_shutdown_timeout_seconds", lambda _: 0.2)
     if trigger == "session_limit":
         monkeypatch.setattr(main, "_SESSION_MAX_SECONDS", 0.01)
     with client.websocket_connect(
@@ -1405,7 +1406,7 @@ def test_shutdown_deadline_cancels_final_drain_and_releases_slot(
     fake.translation_release = threading.Event()
     slots = ObservedSlots()
     monkeypatch.setattr(main, "_audio_session_slots", slots)
-    monkeypatch.setattr(main, "_SHUTDOWN_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(main, "_shutdown_timeout_seconds", lambda _: 0.05)
     with client.websocket_connect(
         "/ws/audio", headers={"origin": "http://testserver"}
     ) as websocket:
@@ -1453,3 +1454,88 @@ def test_provider_exception_payload_and_chain_never_enter_logs(
     assert "ValueError" in caplog.text
     assert marker not in caplog.text
     assert not any(record.exc_info for record in caplog.records)
+
+
+def test_saved_limits_apply_to_new_transcript_sessions_only(google_client, monkeypatch):
+    client, _ = google_client
+    monkeypatch.setattr(main, "ADMIN_PASSWORD", "test-admin")
+    received_timeouts = []
+    wait_for = asyncio.wait_for
+
+    async def observe_wait(awaitable, timeout):
+        if getattr(awaitable, "cr_code", None) is FakeModels.generate_content.__code__:
+            received_timeouts.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", observe_wait)
+    headers = {"origin": "http://testserver"}
+    with client.websocket_connect("/ws/transcript", headers=headers) as existing:
+        assert _receive_app_message(existing) == {"type": "ready"}
+        saved = client.post(
+            "/admin/endpoints/transcript",
+            auth=("admin", "test-admin"),
+            headers=headers,
+            data={
+                "revision": "0",
+                "max_transcript_chars": "24",
+                "interim_timeout_seconds": "3",
+                "final_timeout_seconds": "20",
+            },
+            follow_redirects=False,
+        )
+        assert saved.status_code == 303
+        existing.send_json({"type": "final", "text": "x" * 25})
+        assert _receive_app_message(existing)["type"] == "final"
+
+    with client.websocket_connect("/ws/transcript", headers=headers) as new:
+        assert _receive_app_message(new)["type"] == "ready"
+        new.send_json({"type": "interim", "text": "a"})
+        assert _receive_app_message(new)["type"] == "interim"
+        new.send_text(json.dumps({"type": "final", "text": "🎤" * 24}, ensure_ascii=True))
+        assert _receive_app_message(new)["type"] == "final"
+        new.send_json({"type": "final", "text": "x" * 25})
+        assert _receive_app_message(new)["code"] == "transcript_too_large"
+    assert received_timeouts == [15, 3, 20]
+
+
+def test_saved_segment_length_reaches_live_audio_session(google_client, monkeypatch):
+    client, fake = google_client
+    monkeypatch.setattr(main, "ADMIN_PASSWORD", "test-admin")
+    headers = {"origin": "http://testserver"}
+    saved = client.post(
+        "/admin/endpoints/audio",
+        auth=("admin", "test-admin"),
+        headers=headers,
+        data={
+            "revision": "0",
+            "segment_min_seconds": "0.1",
+            "segment_target_seconds": "0.2",
+            "segment_max_seconds": "0.2",
+            "interim_timeout_seconds": "4",
+            "final_timeout_seconds": "19",
+        },
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303
+    boundary = threading.Event()
+
+    class ObservedSession(FakeGoogleSession):
+        async def send_realtime_input(self, **kwargs):
+            await super().send_realtime_input(**kwargs)
+            if "activity_end" in kwargs:
+                boundary.set()
+
+    fake.session = ObservedSession()
+    fake.session.eof_on_stop = False
+    frame = b"\x40\x1f" * 1600
+    with client.websocket_connect("/ws/audio", headers=headers) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_bytes(frame)
+        ws.send_bytes(frame)
+        assert boundary.wait(2)
+        assert [next(iter(item)) for item in fake.session.sent][:4] == [
+            "activity_start",
+            "audio",
+            "audio",
+            "activity_end",
+        ]

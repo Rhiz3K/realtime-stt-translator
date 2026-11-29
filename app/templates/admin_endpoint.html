@@ -1,0 +1,43 @@
+{% extends "admin_base.html" %}
+{% block title %}{{ endpoint.path }} · Endpointy{% endblock %}
+{% block crumb %}<a href="/admin/">Endpointy</a>{% endblock %}
+{% block content %}
+<header class="endpoint-heading">
+  <h1><span class="method">{{ endpoint.method }}</span> <code>{{ endpoint.path }}</code></h1>
+  <p>{{ endpoint.detail }}</p>
+  <p class="muted">Přístup · {{ request.state.translator_access if endpoint.access == 'translator' else endpoint.access }}</p>
+</header>
+{% if notice %}<p class="admin-notice" role="status">{{ notice }}</p>{% endif %}
+{% if endpoint.options %}
+<form class="panel settings-panel" method="post" action="/admin/endpoints/{{ key }}">
+  <h2>Nastavení</h2>
+  <p class="muted">Uložené změny se použijí od příští relace.</p>
+  <input type="hidden" name="revision" value="{{ revision }}">
+  {% for name in endpoint.options %}
+    {% set option = options[name] %}
+    <div class="setting">
+      <div>
+        <label for="{{ name }}">{{ option.label }}</label>
+        <p id="help-{{ name }}">{{ option.description }}</p>
+        {% if name in shared %}<small id="scope-{{ name }}">Společné pro <code>/ws/transcript</code> a <code>/ws/audio</code>.</small>{% endif %}
+      </div>
+      <div>
+        <div class="number-field">
+          <input id="{{ name }}" name="{{ name }}" type="number" required
+                 min="{{ option.minimum }}" max="{{ option.maximum }}" step="{{ '1' if defaults[name] is integer else 'any' }}"
+                 value="{{ submitted.get(name, current[name]) }}"
+                 aria-describedby="help-{{ name }} range-{{ name }}{% if name in shared %} scope-{{ name }}{% endif %}{% if name in errors %} error-{{ name }}{% endif %}"
+                 {% if name in errors %}aria-invalid="true"{% endif %}>
+          <span aria-hidden="true">{{ option.unit }}</span>
+        </div>
+        <small id="range-{{ name }}">Platí {{ current[name] }} · Výchozí {{ defaults[name] }} · Rozsah {{ option.minimum }}–{{ option.maximum }} {{ option.unit }}</small>
+        {% if name in errors %}<p class="field-error" id="error-{{ name }}" role="alert">{{ errors[name] }}</p>{% endif %}
+      </div>
+    </div>
+  {% endfor %}
+  <button class="primary-button" type="submit">Uložit nastavení</button>
+</form>
+{% else %}
+<p class="read-only">Vlastnosti tohoto endpointu jsou pouze pro čtení.</p>
+{% endif %}
+{% endblock %}
