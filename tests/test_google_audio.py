@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import google_audio
+from app.endpoint_settings import EndpointSettings
 
 
 def _message(*, interim: str | None = None, final: str | None = None):
@@ -90,14 +91,12 @@ class _ManualUpstream:
         self.closed = True
 
 
-def test_manual_activity_waits_for_generation_before_reopening_without_losing_pcm(
-    monkeypatch,
-):
-    monkeypatch.setattr(google_audio, "SEGMENT_MAX_SECONDS", 0.2)
+def test_manual_activity_waits_for_generation_before_reopening_without_losing_pcm():
+    settings = EndpointSettings(segment_min_seconds=0.1, segment_target_seconds=0.2, segment_max_seconds=0.2)
 
     async def scenario():
         upstream = _ManualUpstream()
-        session = google_audio.GoogleAudioSession(upstream)
+        session = google_audio.GoogleAudioSession(upstream, settings)
         received = []
 
         async def read():
@@ -159,12 +158,12 @@ def test_manual_activity_waits_for_generation_before_reopening_without_losing_pc
 def test_manual_boundary_cannot_reopen_after_timeout_or_cancel_or_use_stale_ack(
     monkeypatch, cancel
 ):
-    monkeypatch.setattr(google_audio, "SEGMENT_MAX_SECONDS", 0.1)
+    settings = EndpointSettings(segment_min_seconds=0.1, segment_target_seconds=0.1, segment_max_seconds=0.1)
     monkeypatch.setattr(google_audio, "TURN_FINALIZATION_TIMEOUT_SECONDS", 0.02)
 
     async def scenario():
         upstream = _ManualUpstream()
-        session = google_audio.GoogleAudioSession(upstream)
+        session = google_audio.GoogleAudioSession(upstream, settings)
         # Previous completion must be cleared before issuing a new end.
         await upstream.messages.put(
             SimpleNamespace(server_content=SimpleNamespace(generation_complete=True))

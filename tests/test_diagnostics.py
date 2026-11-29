@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import diagnostics, google_audio
+from app.endpoint_settings import EndpointSettings
 
 
 PRIVATE = "PRIVATE_CANARY transcript password cookie API-key raw-provider-response"
@@ -149,10 +150,10 @@ def test_http_failures_log_attempts_status_and_retry_without_response_body(
 
 @pytest.mark.parametrize("failure", ["timeout", "invalid_json", "empty_language"])
 def test_timeout_and_invalid_pair_are_distinguishable_without_logging_content(
-    caplog, monkeypatch, failure
+    caplog, failure
 ):
     caplog.set_level(logging.INFO, logger="uvicorn.error")
-    monkeypatch.setattr(google_audio, "INTERIM_TIMEOUT_SECONDS", 0.005)
+    settings = EndpointSettings(interim_timeout_seconds=0.005)
 
     async def generate_content(**_kwargs):
         if failure == "timeout":
@@ -169,7 +170,7 @@ def test_timeout_and_invalid_pair_are_distinguishable_without_logging_content(
         )
         with diagnostics.session("web_speech"), diagnostics.work(4):
             with pytest.raises((TimeoutError, google_audio.TranslationFailure)):
-                await google_audio.GeminiPairTranslator(client).translate(
+                await google_audio.GeminiPairTranslator(client, settings).translate(
                     PRIVATE, "interim"
                 )
 

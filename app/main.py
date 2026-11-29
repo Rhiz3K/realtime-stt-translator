@@ -19,6 +19,7 @@ from urllib.parse import quote, urlparse
 
 from dotenv import load_dotenv
 from fastapi import (
+    Depends,
     FastAPI,
     Form,
     HTTPException,
@@ -33,12 +34,11 @@ from google import genai
 from google.genai import errors
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app import diagnostics
+from app import admin, diagnostics
+from app.endpoint_settings import DEFAULTS, EndpointSettings, SettingsStore
 from app.google_audio import (
-    FINAL_TIMEOUT_SECONDS,
     MAX_AUDIO_CHUNK_BYTES,
     MAX_FINAL_BACKLOG,
-    MAX_TRANSCRIPT_CHARS,
     TRANSCRIBE_MODEL,
     GeminiPairTranslator,
     GoogleAudioSession,
@@ -82,6 +82,7 @@ def _env_int(name: str, default: int) -> tuple[int, bool]:
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 AUTH_ENABLED, _AUTH_ENABLED_VALID = _env_bool("AUTH_ENABLED", True)
 APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "").strip()
 AUTH_SECRET = os.getenv("AUTH_SECRET", "").strip() or APP_PASSWORD
 AUTH_COOKIE_NAME = (
     os.getenv("AUTH_COOKIE_NAME", "translator_auth").strip() or "translator_auth"
@@ -112,20 +113,25 @@ _GOOGLE_SETUP_TIMEOUT_SECONDS = 15.0
 _GOOGLE_CLOSE_TIMEOUT_SECONDS = 2.0
 _GOOGLE_SEND_TIMEOUT_SECONDS = 2.0
 _FINAL_TRANSCRIPT_GRACE_SECONDS = 5.0
-_FINAL_DRAIN_SECONDS = (MAX_FINAL_BACKLOG + 1) * (
-    (2 * FINAL_TIMEOUT_SECONDS) + 0.25
-) + 1
-_SHUTDOWN_TIMEOUT_SECONDS = (
-    _GOOGLE_SEND_TIMEOUT_SECONDS * 2
-    + _FINAL_TRANSCRIPT_GRACE_SECONDS
-    + _GOOGLE_CLOSE_TIMEOUT_SECONDS
-    + _FINAL_DRAIN_SECONDS
-    + 5.0
-)
 _AUDIO_BYTES_PER_SECOND = 16_000 * 2
 _AUDIO_BURST_BYTES = _AUDIO_BYTES_PER_SECOND * 2
 _MAX_CONCURRENT_AUDIO_SESSIONS = 4
 _audio_session_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_AUDIO_SESSIONS)
+
+
+def _final_drain_seconds(settings: EndpointSettings) -> float:
+    # Allow each accepted final two attempts plus the retry delay.
+    return (MAX_FINAL_BACKLOG + 1) * (2 * settings.final_timeout_seconds + 0.25) + 1
+
+
+def _shutdown_timeout_seconds(settings: EndpointSettings) -> float:
+    return (
+        _GOOGLE_SEND_TIMEOUT_SECONDS * 2
+        + _FINAL_TRANSCRIPT_GRACE_SECONDS
+        + _GOOGLE_CLOSE_TIMEOUT_SECONDS
+        + _final_drain_seconds(settings)
+        + 5.0
+    )
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -196,6 +202,13 @@ app = FastAPI(
 app.add_middleware(SecurityHeadersMiddleware)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 templates = Jinja2Templates(directory=BASE_DIR / "templates")
+app.state.templates = templates
+app.state.endpoint_settings = SettingsStore(
+    Path(
+        os.getenv("ENDPOINT_SETTINGS_PATH")
+        or BASE_DIR.parent / "data" / "endpoint-settings.sqlite3"
+    )
+)
 
 
 def _b64url_encode(value: bytes) -> str:
@@ -358,6 +371,44 @@ def _allow_login_attempt(client_ip: str, *, password_matches: bool) -> bool:
         return True
 
 
+def _admin_enabled() -> bool:
+    return (
+        bool(ADMIN_PASSWORD)
+        and ADMIN_PASSWORD.lower() not in _PLACEHOLDERS
+        and not secrets.compare_digest(ADMIN_PASSWORD.encode(), APP_PASSWORD.encode())
+    )
+
+
+def _require_admin(request: Request) -> None:
+    if not _admin_enabled():
+        raise HTTPException(404)
+    challenge = {"WWW-Authenticate": 'Basic realm="Sprava endpointu", charset="UTF-8"'}
+    scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "basic" or not encoded:
+        raise HTTPException(401, "Přihlaste se jako správce.", headers=challenge)
+    try:
+        credentials = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        credentials = b""
+    username, separator, password = credentials.partition(b":")
+    matches = (
+        secrets.compare_digest(password, ADMIN_PASSWORD.encode())
+        and username == b"admin"
+        and bool(separator)
+    )
+    client_ip = request.client.host if request.client else "unknown"
+    if not _allow_login_attempt(f"admin/{client_ip}", password_matches=matches):
+        raise HTTPException(429, "Příliš mnoho pokusů o přihlášení.")
+    if not matches:
+        raise HTTPException(401, "Ověření správce selhalo.", headers=challenge)
+    request.state.translator_access = (
+        "Přihlášený uživatel" if AUTH_ENABLED else admin.PUBLIC
+    )
+
+
+app.include_router(admin.router, dependencies=[Depends(_require_admin)])
+
+
 def _render_login(
     request: Request, *, next_path: str = "/", invalid_pwd: bool = False
 ) -> HTMLResponse:
@@ -391,7 +442,7 @@ async def index(request: Request):
         return RedirectResponse(
             url=f"/login?next={quote('/', safe='')}", status_code=303
         )
-    return templates.TemplateResponse(request=request, name="index.html", context={})
+    return templates.TemplateResponse(request=request, name="index.html", context={"admin_enabled": _admin_enabled()})
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -523,7 +574,7 @@ def _create_google_client() -> genai.Client:
 
 
 @asynccontextmanager
-async def _connect_google_live(async_client: object):
+async def _connect_google_live(async_client: object, settings: EndpointSettings = DEFAULTS):
     """Bound setup, then leave the established Live session untimed."""
 
     connection = async_client.live.connect(
@@ -533,7 +584,7 @@ async def _connect_google_live(async_client: object):
         connection.__aenter__(), timeout=_GOOGLE_SETUP_TIMEOUT_SECONDS
     )
     try:
-        yield GoogleAudioSession(google_session)
+        yield GoogleAudioSession(google_session, settings)
     except BaseException as exc:
         suppressed = await asyncio.wait_for(
             connection.__aexit__(type(exc), exc, exc.__traceback__),
@@ -665,7 +716,7 @@ async def _drain_translations(
     # close() discards only the speculative interim. Accepted finals remain in
     # the bounded FIFO and therefore have a finite worst-case drain time.
     coordinator.close()
-    await asyncio.wait_for(translation_task, timeout=_FINAL_DRAIN_SECONDS)
+    await asyncio.wait_for(translation_task, timeout=_final_drain_seconds(coordinator.settings))
 
 
 async def _end_google_input(google_session: object, send_lock: asyncio.Lock) -> None:
@@ -726,7 +777,20 @@ async def _finish_audio_session(
     await websocket.close(code=1000, reason="Finished")
 
 
-async def _serve_audio_session(websocket: WebSocket, sender: _JsonSender) -> None:
+def _session_translations(
+    async_client: object, sender: _JsonSender, settings: EndpointSettings
+) -> TranslationCoordinator:
+    return TranslationCoordinator(
+        GeminiPairTranslator(async_client, settings),
+        sender.send,
+        report=sender.send,
+        settings=settings,
+    )
+
+
+async def _serve_audio_session(
+    websocket: WebSocket, sender: _JsonSender, settings: EndpointSettings
+) -> None:
     client = _create_google_client()
     async_client = client.aio
     coordinator: TranslationCoordinator | None = None
@@ -738,12 +802,10 @@ async def _serve_audio_session(websocket: WebSocket, sender: _JsonSender) -> Non
     finish_task: asyncio.Task[None] | None = None
 
     try:
-        async with _connect_google_live(async_client) as google_session:
+        async with _connect_google_live(async_client, settings) as google_session:
             stop_requested = asyncio.Event()
             send_lock = asyncio.Lock()
-            coordinator = TranslationCoordinator(
-                GeminiPairTranslator(async_client), sender.send, report=sender.send
-            )
+            coordinator = _session_translations(async_client, sender, settings)
             translation_task = asyncio.create_task(coordinator.run())
             google_task = asyncio.create_task(
                 _receive_google_transcripts(google_session, coordinator, stop_requested)
@@ -813,7 +875,7 @@ async def _serve_audio_session(websocket: WebSocket, sender: _JsonSender) -> Non
                         send_lock,
                         terminal_error,
                     ),
-                    timeout=_SHUTDOWN_TIMEOUT_SECONDS,
+                    timeout=_shutdown_timeout_seconds(settings),
                 )
             )
             done, _ = await asyncio.wait(
@@ -863,7 +925,8 @@ async def _receive_browser_transcripts(
         raw = message.get("text")
         if not isinstance(raw, str):
             raise _ClientProtocolError(1008, "Text required", "invalid_message")
-        if len(raw) > MAX_TRANSCRIPT_CHARS * 6 + 128:
+        # One Unicode character can occupy two six-character JSON escapes.
+        if len(raw) > coordinator.settings.max_transcript_chars * 12 + 128:
             raise _ClientProtocolError(
                 1009, "Transcript too large", "transcript_too_large"
             )
@@ -891,7 +954,7 @@ async def _receive_browser_transcripts(
         ):
             raise _ClientProtocolError(1008, "Invalid transcript", "invalid_message")
         text = payload["text"]
-        if len(text) > MAX_TRANSCRIPT_CHARS:
+        if len(text) > coordinator.settings.max_transcript_chars:
             raise _ClientProtocolError(
                 1009, "Transcript too large", "transcript_too_large"
             )
@@ -930,12 +993,12 @@ async def _finish_transcript_session(
     await websocket.close(code=1000, reason="Finished")
 
 
-async def _serve_transcript_session(websocket: WebSocket, sender: _JsonSender) -> None:
+async def _serve_transcript_session(
+    websocket: WebSocket, sender: _JsonSender, settings: EndpointSettings
+) -> None:
     """Translate Web Speech results; never create a paid Live STT connection."""
     async_client = _create_google_client().aio
-    coordinator = TranslationCoordinator(
-        GeminiPairTranslator(async_client), sender.send, report=sender.send
-    )
+    coordinator = _session_translations(async_client, sender, settings)
     stop_requested = asyncio.Event()
     translation_task = asyncio.create_task(coordinator.run())
     browser_task = asyncio.create_task(
@@ -975,7 +1038,7 @@ async def _serve_transcript_session(websocket: WebSocket, sender: _JsonSender) -
                     terminal_error,
                     limit_task in done,
                 ),
-                timeout=_SHUTDOWN_TIMEOUT_SECONDS,
+                timeout=_shutdown_timeout_seconds(settings),
             )
         )
         done, _ = await asyncio.wait(
@@ -1105,10 +1168,11 @@ async def _handle_audio_websocket(websocket: WebSocket):
         await websocket.accept()
         sender = _JsonSender(websocket)
         try:
+            settings, _ = await asyncio.to_thread(websocket.app.state.endpoint_settings.load)
             if websocket.url.path == "/ws/transcript":
-                await _serve_transcript_session(websocket, sender)
+                await _serve_transcript_session(websocket, sender, settings)
             else:
-                await _serve_audio_session(websocket, sender)
+                await _serve_audio_session(websocket, sender, settings)
         except WebSocketDisconnect as exc:
             diagnostics.disconnect(exc.code)
             return

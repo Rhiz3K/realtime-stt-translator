@@ -1,0 +1,21 @@
+{% extends "admin_base.html" %}
+{% block title %}Endpointy · Administrace{% endblock %}
+{% block content %}
+<h1>Endpointy</h1>
+<div class="panel admin-table-wrap">
+  <table class="endpoint-table">
+    <caption class="sr-only">Endpointy aplikace a jejich nastavení</caption>
+    <thead><tr><th scope="col">Cesta</th><th scope="col">Metoda</th><th scope="col">Účel</th><th scope="col">Přístup</th></tr></thead>
+    <tbody>
+    {% for key, endpoint in endpoints.items() %}
+      <tr>
+        <th scope="row"><a href="/admin/endpoints/{{ key }}" aria-label="Detail {{ endpoint.method }} {{ endpoint.path }}"><code>{{ endpoint.path }}</code></a></th>
+        <td><code>{{ endpoint.method }}</code></td>
+        <td>{{ endpoint.summary }}</td>
+        <td>{{ request.state.translator_access if endpoint.access == 'translator' else endpoint.access }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

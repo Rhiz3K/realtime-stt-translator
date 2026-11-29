@@ -35,3 +35,4 @@ app/static/*/models/
 scripts/*.npy
 scripts/*.wav
 scripts/ref_*.txt
+/data/
