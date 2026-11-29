@@ -41,6 +41,7 @@ from app.endpoint_settings import (
     EndpointSettings,
     SettingsStore,
     SettingsUnavailable,
+    StoredSettingsInvalid,
 )
 from app.google_audio import (
     MAX_AUDIO_CHUNK_BYTES,
@@ -451,15 +452,29 @@ async def health_live() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/health/ready")
-async def health_ready():
+async def _readiness(*, allow_admin_repair: bool):
     if configuration_errors():
         return JSONResponse({"status": "not_ready"}, status_code=503)
     try:
         await asyncio.to_thread(app.state.endpoint_settings.load)
+    except StoredSettingsInvalid:
+        if allow_admin_repair and _admin_enabled():
+            return {"status": "admin_repair"}
+        return JSONResponse({"status": "not_ready"}, status_code=503)
     except SettingsUnavailable:
         return JSONResponse({"status": "not_ready"}, status_code=503)
     return {"status": "ready"}
+
+
+@app.get("/health/ready")
+async def health_ready():
+    return await _readiness(allow_admin_repair=False)
+
+
+@app.get("/health/routing")
+async def health_routing():
+    """Keep the proxy route to the authenticated repair form available."""
+    return await _readiness(allow_admin_repair=True)
 
 
 @app.get("/", response_class=HTMLResponse)

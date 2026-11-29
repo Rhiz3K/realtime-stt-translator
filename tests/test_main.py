@@ -1099,6 +1099,7 @@ def test_settings_readiness_matches_both_session_entrypoints(
     path.write_bytes(b"invalid database file")
     monkeypatch.setattr(main.app.state, "endpoint_settings", main.SettingsStore(path))
     assert client.get("/health/ready").status_code == 503
+    assert client.get("/health/routing").status_code == 503
     assert client.get("/health/live").status_code == 200
     for endpoint in ("transcript", "audio"):
         with client.websocket_connect(

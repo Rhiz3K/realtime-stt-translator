@@ -100,10 +100,36 @@ class SettingsConflict(Exception):
 
 
 class SettingsUnavailable(Exception):
-    """Storage is inaccessible or its contents could not be validated."""
+    """No session may start: storage is inaccessible, damaged, or holds values that fail validation."""
 
 
-def _validated(raw: dict) -> EndpointSettings:
+class StoredSettingsInvalid(SettingsUnavailable):
+    """Storage is readable, but an administrator has to repair the saved values first."""
+
+    def __init__(self, fields: tuple[str, ...]):
+        super().__init__("Stored endpoint settings are invalid")
+        # Option names only, never values. Empty when the whole record is undecodable.
+        self.fields = fields
+
+
+@dataclass(frozen=True, slots=True)
+class StoredSettings:
+    """The saved row as an administrator sees it, including values no session may use."""
+
+    # Validated numbers. A name listed in `errors` keeps the stored value exactly as it is.
+    values: dict[str, object]
+    revision: int
+    errors: dict[str, str]
+    # The record is not a JSON object, so `values` are the defaults.
+    undecodable: bool = False
+
+    @property
+    def valid(self) -> bool:
+        return not self.errors and not self.undecodable
+
+
+def _check(raw: dict) -> tuple[dict[str, int | float], dict[str, str]]:
+    """Convert every option that can be converted and explain each one no session may use."""
     values = {}
     errors = {}
     for key, option in OPTIONS.items():
@@ -127,9 +153,7 @@ def _validated(raw: dict) -> EndpointSettings:
     if target in values and high in values and values[target] > values[high]:
         errors[high] = "Maximum musí být větší nebo rovno cílové délce."
         errors[target] = "Cílová délka musí být mezi minimem a maximem."
-    if errors:
-        raise InvalidSettings(errors)
-    return EndpointSettings(**values)
+    return values, errors
 
 
 class SettingsStore:
@@ -137,50 +161,89 @@ class SettingsStore:
         self.path = path
 
     @contextmanager
-    def _connection(self):
+    def _connection(self, *, create: bool = False):
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS endpoint_settings "
-                    "(id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, values_json TEXT NOT NULL)"
-                )
+            if create:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                db = sqlite3.connect(self.path, timeout=3)
+            else:
+                # mode=rw opens only an existing file, so reading never creates the store.
+                uri = f"{self.path.absolute().as_uri()}?mode=rw"
+                db = sqlite3.connect(uri, uri=True, timeout=3)
+            with closing(db), db:
+                # A truncated file can read like an empty table, which a save would then overwrite.
+                if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                    raise SettingsUnavailable
+                if create:
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS endpoint_settings "
+                        "(id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, values_json TEXT NOT NULL)"
+                    )
                 yield db
         except (OSError, sqlite3.Error) as exc:
             raise SettingsUnavailable from exc
 
     @staticmethod
-    def _read(db: sqlite3.Connection) -> tuple[EndpointSettings, int]:
-        row = db.execute(
-            "SELECT values_json, revision FROM endpoint_settings WHERE id = 1"
-        ).fetchone()
+    def _read(db: sqlite3.Connection) -> StoredSettings:
+        row = None
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'endpoint_settings'"
+        ).fetchone():
+            row = db.execute(
+                "SELECT values_json, revision FROM endpoint_settings WHERE id = 1"
+            ).fetchone()
         if row is None:
-            return DEFAULTS, 0
+            return StoredSettings(asdict(DEFAULTS), 0, {})
+        values_json, revision = row
+        if type(revision) is not int:
+            # Without a usable revision no form could be checked against this row.
+            raise SettingsUnavailable
         try:
-            saved = json.loads(row[0])
-            return _validated(asdict(DEFAULTS) | saved), row[1]
-        except (TypeError, ValueError) as exc:
-            raise SettingsUnavailable from exc
+            raw = asdict(DEFAULTS) | json.loads(values_json)
+        except (TypeError, ValueError, RecursionError):
+            return StoredSettings(asdict(DEFAULTS), revision, {}, undecodable=True)
+        values, errors = _check(raw)
+        return StoredSettings(
+            {key: raw[key] if key in errors else values[key] for key in OPTIONS},
+            revision,
+            errors,
+        )
 
-    def load(self) -> tuple[EndpointSettings, int]:
+    def inspect(self) -> StoredSettings:
+        """The saved row for an administrator. Reading never creates or changes the store."""
         # Existing deployments can use defaults on a read-only filesystem until the first edit.
         try:
             self.path.stat()
         except FileNotFoundError:
-            return DEFAULTS, 0
+            return StoredSettings(asdict(DEFAULTS), 0, {})
         except OSError as exc:
             raise SettingsUnavailable from exc
         with self._connection() as db:
             return self._read(db)
 
+    def load(self) -> tuple[EndpointSettings, int]:
+        """Settings for a new session. Fails closed while the saved values need a repair."""
+        stored = self.inspect()
+        if not stored.valid:
+            raise StoredSettingsInvalid(tuple(stored.errors))
+        return EndpointSettings(**stored.values), stored.revision
+
     def save(self, values: dict[str, str], revision: int) -> None:
-        with self._connection() as db:
+        """Store one form; options it does not carry keep their stored value, valid or not."""
+        with self._connection(create=True) as db:
             db.execute("BEGIN IMMEDIATE")
-            current, actual_revision = self._read(db)
-            if revision != actual_revision:
+            stored = self._read(db)
+            if revision != stored.revision:
                 raise SettingsConflict
-            settings = _validated(asdict(current) | values)
+            merged = stored.values | values
+            checked, errors = _check(merged)
+            # Options outside this form may await their own repair; a submitted one must be valid.
+            if errors.keys() & values.keys():
+                raise InvalidSettings(errors)
+            document = {
+                key: merged[key] if key in errors else checked[key] for key in OPTIONS
+            }
             db.execute(
                 "INSERT OR REPLACE INTO endpoint_settings (id, revision, values_json) VALUES (1, ?, ?)",
-                (revision + 1, json.dumps(asdict(settings))),
+                (revision + 1, json.dumps(document)),
             )

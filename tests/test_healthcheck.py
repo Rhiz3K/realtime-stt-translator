@@ -20,7 +20,7 @@ def test_readiness_uses_runtime_port_and_bounded_request(monkeypatch, port, stat
 
     assert healthcheck.main() == (0 if status == 200 else 1)
     request.assert_called_once_with(
-        f"http://127.0.0.1:{port or '8000'}/health/ready", timeout=3
+        f"http://127.0.0.1:{port or '8000'}/health/routing", timeout=3
     )
     response.__exit__.assert_called_once()
 

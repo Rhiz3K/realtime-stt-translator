@@ -377,7 +377,12 @@ procesu. `GET /health/ready` ověří konfiguraci zvoleného poskytovatele,
 přihlášení a čitelnost uloženého nastavení endpointů. Při chybě vrátí
 HTTP 503 s tělem `{"status":"not_ready"}`. Kontrola neúčtuje API požadavek.
 Důvody chybné konfigurace aplikace zapíše do serverového logu při startu.
-Docker `HEALTHCHECK` používá `/health/ready`.
+Docker `HEALTHCHECK` používá `/health/routing`. Při neplatných uložených hodnotách
+vrátí tato kontrola HTTP 200 se stavem `admin_repair`, pokud je zapnutá administrace.
+Správce se tak dostane k opravnému formuláři i přes Traefik. Připravenost překladu
+zůstane na `/health/ready` červená až do uložení platných hodnot. Při poškození
+souboru SQLite nebo chybné konfiguraci vracejí obě kontroly 503.
+[Kontroly stavu v Coolify](https://coolify.io/docs/applications/configuration/health-checks)
 
 V Coolify vyberte build pack **Dockerfile**, soubor `/Dockerfile` a port `8000`.
 Pokud nastavujete vlastní Healthcheck v Coolify, použijte typ **CMD** a příkaz

@@ -30,7 +30,7 @@
                  {% if name in errors %}aria-invalid="true"{% endif %}>
           <span aria-hidden="true">{{ option.unit }}</span>
         </div>
-        <small id="range-{{ name }}">Platí {{ current[name] }} · Výchozí {{ defaults[name] }} · Rozsah {{ option.minimum }}–{{ option.maximum }} {{ option.unit }}</small>
+        <small id="range-{{ name }}">Uložená hodnota {{ current[name] }} · Výchozí {{ defaults[name] }} · Rozsah {{ option.minimum }}–{{ option.maximum }} {{ option.unit }}</small>
         {% if name in errors %}<p class="field-error" id="error-{{ name }}" role="alert">{{ errors[name] }}</p>{% endif %}
       </div>
     </div>
