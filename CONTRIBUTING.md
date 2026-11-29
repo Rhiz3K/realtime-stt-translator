@@ -67,6 +67,10 @@ fix(ws): preserve final after superseded interim
 test(google): cover live session rollover
 ```
 
+Write issue and pull request titles and descriptions in English. Keep quoted
+UI text, error messages and speech samples in their original language when
+readers need the exact wording.
+
 Before opening a pull request:
 
 - run the full tests and compile check;

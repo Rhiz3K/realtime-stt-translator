@@ -37,6 +37,12 @@ text translation and backup audio. Keep provider selection out of the browser.
 Preserve the microphone-only UI, fixed language pair and bounded buffers. Do not add
 configuration messages to either WebSocket protocol.
 
+## Issues and pull requests
+
+Write GitHub issue and pull request titles and descriptions in English, including
+checklists and test results. Preserve the original wording of quoted UI text,
+error messages and speech samples when it matters to the report.
+
 ## Layout
 
 - `app/main.py`: auth, security headers, health and protected audio/transcript WS.
