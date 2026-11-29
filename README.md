@@ -446,7 +446,9 @@ pro finální překlad `gemini-3.5-flash-lite`.
 | OpenAI HTTP | 16/16 | 3,12 / 4,73 | 15/16 | 1,56 / 1,99 |
 | OpenAI WebSocket | 16/16 | 2,98 / 3,92 | 14/16 | 1,36 / 1,56 |
 
-U OpenAI se v každé variantě zobrazil finální překlad ve všech 16 relacích a všechny řádně skončily.
+První dvojice titulků byla u OpenAI vidět v mediánu za 1,41 s přes HTTP a 1,24 s přes WebSocket
+(16 relací na variantu). V tabulce je čas, kdy se v obou jazycích poprvé objevil požadovaný význam.
+V každé variantě OpenAI se zobrazil finální překlad ve všech 16 relacích a všechny řádně skončily.
 Všechny tři pokusy, které nesplnily finální kontrolu, minuly totéž ruské slovní kritérium u klipu
 `1988`. Rozdíl 15/16 proti 14/16 tak sám o sobě nevypovídá o obecné kvalitě překladu.
 U Googlu všech 16 relací skončilo chybovým stavem při
@@ -488,6 +490,20 @@ Při překladu **referenčního českého textu** do obou jazyků splnil GLM kri
 3.8 Flash u 7/8 a lokální OPUS-MT u 5/8. OpenCode Go přímý požadavek titulkové aplikace odmítl a jeho
 předplatné vyžaduje provoz typický pro kódovacího agenta.
 [Podmínky OpenCode Go](https://opencode.ai/docs/console/go/#where-can-i-use-it)
+
+### Co ukázaly testy výpadků
+
+- **Chyba přepisu během řeči.** Když OpenAI ohlásil chybu jednoho úseku a další úsek ještě čekal
+  na přepis, server přestal předávat nový zvuk. Prohlížeč dál ukazoval „Poslouchám…“. V lokálním testu
+  přišlo upozornění po pěti sekundách u obou překladových transportů. Dva mezitím poslané zvukové bloky
+  se v obou případech k přepisu nedostaly.
+  [Příjem audia](app/main.py#L750) · [Zpracování chyby přepisu](app/main.py#L1005)
+- **Stop při použití Web Speech.** Pokud rozpoznávač po stisku Stop odvolal poslední náhled a včas
+  neposlal událost `end`, klient zapsal odvolaný překlad do historie jako nepotvrzený. Když už byla
+  poslední věta dokončená, událost `no-speech` během zastavování vyvolala zbytečné varování.
+  Oba případy jsme ověřili simulací událostí v klientu. [Zpracování událostí Web Speech](app/static/web-speech.js#L86)
+
+[Úplná revize kódu, priority oprav a doporučení obou recenzentů](benchmarks/results/2026-11-29-code-review.md)
 
 ### Doporučená kombinace
 
