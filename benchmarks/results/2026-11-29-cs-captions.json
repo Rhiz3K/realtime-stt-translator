@@ -1,0 +1,944 @@
+{
+  "date": "2026-11-29",
+  "reference_commit": "916bd5fb8231b2c0002c4f4a4fa5f31733a90aca",
+  "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+  "clip_ids": [
+    "1827",
+    "1945",
+    "1697",
+    "1866",
+    "1988",
+    "1748",
+    "819",
+    "431"
+  ],
+  "wav_seconds": 61.86,
+  "source_words": 108,
+  "location": "local CPU + Chromium; selected remote calls over OpenRouter",
+  "reference_repeat": 1,
+  "availability": {
+    "n_models": 30,
+    "microsoft": [
+      "microsoft/mai-transcribe-2",
+      "microsoft/mai-transcribe-1.5"
+    ],
+    "microsoft/mai-transcribe-2-streaming": {
+      "catalog_status": 404,
+      "endpoints": 0,
+      "transcription_request": {
+        "status": 400,
+        "error": "Model microsoft/mai-transcribe-2-streaming does not exist",
+        "code": 400
+      }
+    },
+    "microsoft/mai-transcribe-2": {
+      "catalog_status": 200,
+      "endpoints": 1
+    }
+  },
+  "configurations": {
+    "google": {
+      "label": "Google Gemini (#16)",
+      "first": {
+        "n": 8,
+        "p50_ms": 3790.2,
+        "p95_ms": 4836.445
+      },
+      "final": {
+        "n": 7,
+        "p50_ms": 1712.0,
+        "p95_ms": 1881.01
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "terminal_error": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3776.7,
+          "final_correct_after_speech_end_ms": 1679.8,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3981.5,
+          "final_correct_after_speech_end_ms": 1851.4,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2600.6,
+          "final_correct_after_speech_end_ms": 1712.0,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 3926.0,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2622.7,
+          "final_correct_after_speech_end_ms": 1795.5,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2143.9,
+          "final_correct_after_speech_end_ms": 1893.7,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3803.7,
+          "final_correct_after_speech_end_ms": 1203.7,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5296.8,
+          "final_correct_after_speech_end_ms": 1633.0,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        }
+      ]
+    },
+    "openai_http": {
+      "label": "OpenAI HTTP (#16)",
+      "first": {
+        "n": 8,
+        "p50_ms": 3120.35,
+        "p95_ms": 5741.66
+      },
+      "final": {
+        "n": 8,
+        "p50_ms": 1569.5,
+        "p95_ms": 1885.325
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "completed": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 6625.9,
+          "final_correct_after_speech_end_ms": 1938.0,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3122.8,
+          "final_correct_after_speech_end_ms": 1442.5,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2094.1,
+          "final_correct_after_speech_end_ms": 1582.9,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 4099.5,
+          "final_correct_after_speech_end_ms": 1556.1,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2943.7,
+          "final_correct_after_speech_end_ms": 1502.8,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3297.8,
+          "final_correct_after_speech_end_ms": 1649.4,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3115.7,
+          "final_correct_after_speech_end_ms": 1333.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3117.9,
+          "final_correct_after_speech_end_ms": 1787.5,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        }
+      ]
+    },
+    "openai_ws": {
+      "label": "OpenAI WebSocket (#16)",
+      "first": {
+        "n": 8,
+        "p50_ms": 2998.5,
+        "p95_ms": 3724.19
+      },
+      "final": {
+        "n": 7,
+        "p50_ms": 1471.2,
+        "p95_ms": 1585.03
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "completed": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2953.2,
+          "final_correct_after_speech_end_ms": 1408.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3284.4,
+          "final_correct_after_speech_end_ms": 1320.8,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2099.9,
+          "final_correct_after_speech_end_ms": 1534.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3961.0,
+          "final_correct_after_speech_end_ms": 1471.2,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 2174.5,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3174.5,
+          "final_correct_after_speech_end_ms": 1507.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2976.8,
+          "final_correct_after_speech_end_ms": 1293.4,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3020.2,
+          "final_correct_after_speech_end_ms": 1606.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        }
+      ]
+    },
+    "mai_glm": {
+      "label": "MAI po pauze + GLM",
+      "first": {
+        "n": 8,
+        "p50_ms": 7410.3,
+        "p95_ms": 8906.85
+      },
+      "final": {
+        "n": 8,
+        "p50_ms": 2188.6,
+        "p95_ms": 2609.85
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "completed": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 8604.6,
+          "final_correct_after_speech_end_ms": 2424.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 6779.3,
+          "final_correct_after_speech_end_ms": 2199.3,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 7642.7,
+          "final_correct_after_speech_end_ms": 2042.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 8276.7,
+          "final_correct_after_speech_end_ms": 2416.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 9069.6,
+          "final_correct_after_speech_end_ms": 2709.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 7177.9,
+          "final_correct_after_speech_end_ms": 2177.9,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 4256.7,
+          "final_correct_after_speech_end_ms": 1656.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5489.9,
+          "final_correct_after_speech_end_ms": 1857.9,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        }
+      ]
+    },
+    "mai_prefix_glm": {
+      "label": "MAI s náhledy + GLM",
+      "first": {
+        "n": 8,
+        "p50_ms": 2961.55,
+        "p95_ms": 5574.845
+      },
+      "final": {
+        "n": 7,
+        "p50_ms": 1951.2,
+        "p95_ms": 3260.26
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "completed": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5643.9,
+          "final_correct_after_speech_end_ms": 2414.8,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5446.6,
+          "final_correct_after_speech_end_ms": 1983.2,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 2801.2,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2906.8,
+          "final_correct_after_speech_end_ms": 1810.9,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2765.0,
+          "final_correct_after_speech_end_ms": 1807.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3016.3,
+          "final_correct_after_speech_end_ms": 1951.2,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2631.5,
+          "final_correct_after_speech_end_ms": 1432.3,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3980.5,
+          "final_correct_after_speech_end_ms": 3622.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        }
+      ]
+    },
+    "mai_mimo": {
+      "label": "MAI po pauze + MiMo",
+      "first": {
+        "n": 8,
+        "p50_ms": 8439.95,
+        "p95_ms": 9595.64
+      },
+      "final": {
+        "n": 8,
+        "p50_ms": 3039.2,
+        "p95_ms": 3375.655
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "terminal_error": 2,
+        "completed": 6
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 9445.1,
+          "final_correct_after_speech_end_ms": 3265.1,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 7158.8,
+          "final_correct_after_speech_end_ms": 2578.8,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 8472.5,
+          "final_correct_after_speech_end_ms": 2872.5,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 8845.6,
+          "final_correct_after_speech_end_ms": 2985.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 9676.7,
+          "final_correct_after_speech_end_ms": 3316.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 8407.4,
+          "final_correct_after_speech_end_ms": 3407.4,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5245.0,
+          "final_correct_after_speech_end_ms": 2645.0,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 6020.1,
+          "final_correct_after_speech_end_ms": 3092.8,
+          "dom_verified": true,
+          "server_outcome": "terminal_error"
+        }
+      ]
+    },
+    "nemo_glm": {
+      "label": "Nemotron streaming + GLM",
+      "first": {
+        "n": 7,
+        "p50_ms": 3967.7,
+        "p95_ms": 5770.57
+      },
+      "final": {
+        "n": 4,
+        "p50_ms": 1920.6,
+        "p95_ms": 2258.745
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "completed": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3951.0,
+          "final_correct_after_speech_end_ms": 2304.3,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 4255.7,
+          "final_correct_after_speech_end_ms": 1840.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": false,
+          "final_both": false,
+          "first_correct_after_onset_ms": null,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 5359.6,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2709.9,
+          "final_correct_after_speech_end_ms": 1704.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 3255.3,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 3967.7,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5946.7,
+          "final_correct_after_speech_end_ms": 2000.6,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        }
+      ]
+    },
+    "parakeet_mimo": {
+      "label": "Parakeet + MiMo",
+      "first": {
+        "n": 8,
+        "p50_ms": 4555.95,
+        "p95_ms": 8027.04
+      },
+      "final": {
+        "n": 7,
+        "p50_ms": 2676.8,
+        "p95_ms": 13764.65
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "completed": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 4702.3,
+          "final_correct_after_speech_end_ms": 2155.5,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 7090.0,
+          "final_correct_after_speech_end_ms": 2510.0,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 2601.2,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 4409.6,
+          "final_correct_after_speech_end_ms": 2283.0,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3106.8,
+          "final_correct_after_speech_end_ms": 2946.5,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 3692.8,
+          "final_correct_after_speech_end_ms": 2676.8,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5703.3,
+          "final_correct_after_speech_end_ms": 3103.3,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 8531.6,
+          "final_correct_after_speech_end_ms": 18333.8,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        }
+      ]
+    },
+    "parakeet_opus": {
+      "label": "Parakeet + OPUS-MT",
+      "first": {
+        "n": 7,
+        "p50_ms": 2304.1,
+        "p95_ms": 5529.88
+      },
+      "final": {
+        "n": 3,
+        "p50_ms": 1220.4,
+        "p95_ms": 1287.27
+      },
+      "dom_ok": 8,
+      "outcomes": {
+        "completed": 8
+      },
+      "trials": [
+        {
+          "clip_id": "1827",
+          "first_both": false,
+          "final_both": false,
+          "first_correct_after_onset_ms": null,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1945",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 5874.7,
+          "final_correct_after_speech_end_ms": 1294.7,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1697",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 2082.1,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1866",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 3487.9,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1988",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 1970.9,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "1748",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 2304.1,
+          "final_correct_after_speech_end_ms": 1220.4,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "819",
+          "first_both": true,
+          "final_both": true,
+          "first_correct_after_onset_ms": 1906.9,
+          "final_correct_after_speech_end_ms": 1040.2,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        },
+        {
+          "clip_id": "431",
+          "first_both": true,
+          "final_both": false,
+          "first_correct_after_onset_ms": 4725.3,
+          "final_correct_after_speech_end_ms": null,
+          "dom_verified": true,
+          "server_outcome": "completed"
+        }
+      ]
+    }
+  },
+  "asr": {
+    "asr_mai": {
+      "n": 8,
+      "p50_ms": 714.85,
+      "p95_ms": 1612.615,
+      "edits": 6,
+      "nwords": 108,
+      "wer_pct": 5.56,
+      "reported_usd": 0.001805556,
+      "billing_rows": 8
+    },
+    "asr_whisper": {
+      "n": 8,
+      "p50_ms": 1364.15,
+      "p95_ms": 2206.315,
+      "edits": 20,
+      "nwords": 108,
+      "wer_pct": 18.52,
+      "reported_usd": 0.000205994,
+      "billing_rows": 8
+    },
+    "asr_parakeet": {
+      "n": 8,
+      "p50_ms": 690.6,
+      "p95_ms": 1217.605,
+      "edits": 29,
+      "nwords": 108,
+      "wer_pct": 26.85,
+      "reported_usd": null,
+      "billing_rows": 0
+    },
+    "asr_nemo": {
+      "n": 8,
+      "p50_ms": 5568.8,
+      "p95_ms": 9783.41,
+      "edits": 46,
+      "nwords": 108,
+      "wer_pct": 42.59,
+      "reported_usd": null,
+      "billing_rows": 0
+    }
+  },
+  "translation": {
+    "mt_or_glm_low": {
+      "n": 8,
+      "p50_ms": 865.15,
+      "p95_ms": 1088.055,
+      "both": 8,
+      "reported_usd": 0.00037516,
+      "billing_rows": 8
+    },
+    "mt_or_mimo": {
+      "n": 8,
+      "p50_ms": 1347.75,
+      "p95_ms": 3065.18,
+      "both": 7,
+      "reported_usd": 0.000258141,
+      "billing_rows": 8
+    },
+    "mt_or_qwen": {
+      "n": 8,
+      "p50_ms": 1566.2,
+      "p95_ms": 2129.355,
+      "both": 7,
+      "reported_usd": 0.000384031,
+      "billing_rows": 8
+    },
+    "mt_opus": {
+      "n": 8,
+      "p50_ms": 257.85,
+      "p95_ms": 363.79,
+      "both": 5,
+      "reported_usd": null,
+      "billing_rows": 0
+    }
+  },
+  "mai_prefix_stt_usage": {
+    "calls": 31,
+    "input_seconds": 129.66,
+    "reported_usd": 0.00397222,
+    "billing_rows": 31,
+    "ratio_to_raw_wav": 2.096
+  }
+}
