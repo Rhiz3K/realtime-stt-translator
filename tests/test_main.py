@@ -378,6 +378,9 @@ def test_web_speech_rejects_binary_audio(google_client):
         assert _receive_app_message(ws) == {"type": "ready"}
         ws.send_bytes(b"\0\0")
         assert _receive_app_message(ws)["code"] == "invalid_message"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(ws)
+        assert closed.value.code == 1008
     assert fake.connect_calls == fake.translation_calls == []
 
 
@@ -413,6 +416,9 @@ def test_web_speech_uses_shared_paid_session_limit(google_client, monkeypatch):
         "/ws/transcript", headers={"origin": "http://testserver"}
     ) as ws:
         assert _receive_app_message(ws)["code"] == "server_busy"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(ws)
+        assert closed.value.code == 1013
     assert fake.connect_calls == fake.translation_calls == []
 
 
@@ -466,6 +472,9 @@ def test_web_speech_message_rate_is_bounded(google_client):
         while (result := _receive_app_message(ws))["type"] != "error":
             assert result == {"type": "interim_reset"}
         assert result["code"] == "transcript_rate_exceeded"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(ws)
+        assert closed.value.code == 1008
 
 
 def test_web_speech_protocol_error_reports_then_drains_accepted_final(google_client):
@@ -1396,6 +1405,8 @@ def test_google_caption_mode_emits_each_turn_once(google_client):
             "První.",
             "Druhá.",
         ]
+        ws.close()
+        assert fake.closed_event.wait(2)
 
 
 def test_stalled_browser_write_and_idle_audio_are_bounded(google_client, monkeypatch):
@@ -1454,6 +1465,8 @@ def test_text_to_audio_handoff_frees_the_only_slot_before_notifying_client(
         assert _receive_app_message(text_ws)["type"] == "ended"
         with client.websocket_connect("/ws/audio", headers=headers) as audio_ws:
             assert _receive_app_message(audio_ws)["type"] == "ready"
+            audio_ws.send_json({"type": "stop"})
+            assert _receive_app_message(audio_ws)["type"] == "ended"
     assert fake.session.closed
     assert fake.client_closed
 
@@ -1964,3 +1977,5 @@ def test_saved_segment_length_reaches_live_audio_session(google_client, monkeypa
             "audio",
             "activity_end",
         ]
+        ws.close()
+        assert fake.closed_event.wait(2)
