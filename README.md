@@ -1,438 +1,352 @@
-# Live Translator
+# Czech Live Translator
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.100%2B-009688.svg)](https://fastapi.tiangolo.com/)
-[![Docker](https://img.shields.io/badge/Docker-ready-2496ED.svg)](Dockerfile)
+Jednoúčelová webová aplikace pro živý překlad české řeči do angličtiny a
+ruštiny. Nemá volbu enginu, modelu, jazyků ani velikosti audio bloků. Hlavní STT
+je opět **Web Speech** (`cs-CZ`, continuous, interim). Server dostává jen české
+přepisy a překládá je přes Google. Dosavadní Google audio je **automatická
+záloha** při nedostupnosti nebo selhání Web Speech. API klíč zůstává na serveru.
 
-Real-time speech-to-text and translation web application. Speak into a microphone, see transcription appear instantly, and get live translations into two target languages simultaneously.
+```text
+mikrofon → Web Speech → /ws/transcript (český interim/final)
+  → jeden Flash-Lite požadavek
+  → {"en": "…", "ru": "…"}
 
-Built with [FastAPI](https://fastapi.tiangolo.com/), powered by four interchangeable STT engines, and designed to run anywhere -- locally, in Docker, or behind a reverse proxy.
-
-![UI screenshot](https://github.com/user-attachments/assets/4f4323e9-7cea-4cd3-a8c9-ad8b4d896147)
-
----
-
-## Table of Contents
-
-- [Features](#features)
-- [Architecture](#architecture)
-- [Quick Start](#quick-start)
-  - [Local Development](#local-development)
-  - [Docker](#docker)
-- [Configuration](#configuration)
-  - [Environment Variables](#environment-variables)
-  - [Engine Selection](#engine-selection)
-- [API Reference](#api-reference)
-  - [HTTP Endpoints](#http-endpoints)
-  - [WebSocket Endpoints](#websocket-endpoints)
-  - [WebSocket Message Format](#websocket-message-format)
-- [Testing](#testing)
-- [Deployment](#deployment)
-  - [Docker Compose](#docker-compose)
-  - [Coolify](#coolify)
-  - [Behind a Reverse Proxy](#behind-a-reverse-proxy)
-- [Security](#security)
-- [Roadmap](#roadmap)
-  - [Optional Future Improvements](#optional-future-improvements)
-- [Contributing](#contributing)
-- [Support](#support)
-- [License](#license)
-
----
-
-## Features
-
-- **Five STT engines** -- switchable in the UI at any time:
-
-  | Engine | Runs on | API Key | Notes |
-  |---|---|---|---|
-  | **Web Speech API** | Browser | None | Chrome/Edge recommended; no server cost |
-  | **Whisper (local)** | Browser | None | On-device ONNX via Transformers.js (WebGPU with CPU/WASM fallback); selectable models tiny…large-v3-turbo (~75 MB–800 MB, cached); runs on desktop and Android Chrome 121+; inspired by [whisper_android](https://github.com/vilassn/whisper_android) |
-  | **Nemotron (local)** | Browser | None | On-device streaming ONNX ([nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)) via onnxruntime-web; **WebGPU strongly recommended** (CPU/WASM works but isn't real-time); ~1.2 GB one-time download; model must be built first ([guide](app/static/nemotron/README.md)) |
-  | **Deepgram Nova-3** | Server | Required | High accuracy, low latency |
-  | **ElevenLabs Scribe v2** | Server or Browser | Required | Server-side proxy or direct browser connection |
-
-- **Real-time translation** into two configurable target languages (powered by [googletrans](https://github.com/ssut/py-googletrans))
-- **Interim + final results** -- partial transcriptions shown live before the utterance is committed
-- **Interim throttling** -- server-side message versioning skips stale translations to prevent queue buildup
-- **Password-protected** -- cookie-based auth with HMAC-signed tokens (can be disabled for VPN/proxy setups)
-- **Rate-limited login** -- 10 attempts per 60 seconds per IP
-- **Engine access control** -- enable/disable engines per deployment via `ENABLED_ENGINES`
-- **Security headers** -- CSP, X-Content-Type-Options, X-Frame-Options, CSRF mitigation
-- **Dark mode** -- automatic (`prefers-color-scheme`) or manual toggle (light/dark/system)
-- **Responsive UI** -- works on desktop, tablet, and mobile
-- **Adjustable font size** -- slider for transcript readability (12--64 px, persisted)
-- **Health check** -- `/health` endpoint for Docker `HEALTHCHECK` and load balancers
-
-## Architecture
-
-```
-┌─────────────┐       ┌──────────────────────────────┐
-│   Browser   │◄─────►│        FastAPI Server         │
-│             │  WS   │                               │
-│  Web Speech ├──────►│  /ws          (text → translate)│
-│  Whisper    ├──────►│  /ws          (text → translate)│
-│  Deepgram   ├──────►│  /ws/deepgram (audio → STT → tr.)│
-│  ElevenLabs ├──────►│  /ws/elevenlabs (audio → STT → tr.)│
-│             │       │                               │
-│  ElevenLabs ├──────►│  ElevenLabs WS (browser mode) │
-│  (browser)  │  WS   │  ↕ /ws for translation only   │
-└─────────────┘       └──────────┬───────────────────┘
-                                 │
-                    ┌────────────┼────────────┐
-                    ▼            ▼            ▼
-              Deepgram API  ElevenLabs API  googletrans
-              (Nova-3 STT)  (Scribe v2)    (translation)
+automatická záloha:
+mikrofon → /ws/audio (PCM16, mono, 16 kHz)
+  → gemini-3.5-transcribe-live (cs-CZ, SMART) → stejný překlad EN + RU
 ```
 
-**Web Speech** -- The browser's built-in `SpeechRecognition` API handles STT locally; recognized text is sent to `/ws` for translation only.
+## Pevné chování
 
-**Whisper (local)** -- The browser downloads a Whisper model ([onnx-community](https://huggingface.co/onnx-community) ONNX) and runs it on-device via Transformers.js, with [Silero VAD](https://github.com/snakers4/silero-vad) (also in-browser ONNX) segmenting speech from silence. It uses **WebGPU** when available (recommended, including Android Chrome 121+) and otherwise runs on **CPU/WASM** -- multi-threaded when the page is cross-origin isolated (the app sends the required COOP/COEP headers). The backend is selectable in Settings. Audio never leaves the client; only transcribed text is sent to `/ws` for translation. Similar in spirit to the native [whisper_android](https://github.com/vilassn/whisper_android), but runs entirely in the browser.
+- Web Speech posílá průběžné hypotézy i finaly rovnou do překladače. Při této
+  cestě se placené Google Live STT **vůbec neotevírá**. PCM se používá jen
+  místně pro statistiky a kontrolu, zda rozpoznávání nezamrzlo.
+- Google záloha používá `gemini-3.5-transcribe-live`, jazyk `cs-CZ` a `SMART`.
+- Pro časté průběžné překlady se používá `gemini-3.1-flash-lite` s minimálním
+  thinking. Původní 2.5 v nasazeném projektu vracel 404; dostupnost 3.1 byla
+  ověřena skutečným strukturovaným požadavkem.
+- Každý finální přepis se ihned překládá přes `gemini-3.5-flash-lite`.
+- EN a RU vzniknou v jednom structured-output požadavku a do prohlížeče dorazí
+  atomicky v jednom JSON objektu.
+- Rychle se měnící interim hypotézy se slučují na jeden průběžný požadavek a
+  jednu nejnovější čekající hodnotu; finální překlady mají vždy přednost.
+- Server přijímá audio nejvýše rychlostí reálného času a současně povolí čtyři
+  placené relace dohromady na obou cestách **na proces**. Textový vstup má limit
+  12 000 znaků, 20 zpráv/s s rezervou 40 zpráv a omezenou frontu finalů.
+  Také limiter přihlášení je lokální procesu;
+  více workerů nebo replik násobí limity. Pro společný limit je nutná externí
+  koordinace; výchozí Docker spouští jeden worker.
+- Přenosová fronta prohlížeče má pevný limit 16 000 B (0,5 s PCM). Pokud síť
+  nestíhá, mikrofon se zastaví a v historii zůstane upozornění na možnou mezeru.
+- Aplikace neukládá audio ani přepisy. Web Speech může audio zpracovávat přes
+  službu výrobce prohlížeče; nejde o záruku offline rozpoznávání.
 
-**Nemotron (local)** -- The browser runs NVIDIA's [Nemotron-3.5-ASR streaming](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) model (a cache-aware FastConformer encoder + RNN-T decoder, 40 language-locales) fully on-device via onnxruntime-web. The encoder runs on **WebGPU** (strongly recommended — real-time) with a CPU/WASM fallback that works but isn't real-time for this 600 M model. Because it streams, it shows a growing live transcription and commits a final on each pause; audio never leaves the client, only text goes to `/ws`. The model assets (~1.2 GB fp16) are generated, not committed — build them once with `scripts/prepare_nemotron_onnx.py` (see [app/static/nemotron/README.md](app/static/nemotron/README.md)).
+## Web Speech a automatická záloha
 
-**Deepgram** -- Raw PCM audio streams from the browser to `/ws/deepgram`. The server proxies it to the Deepgram SDK for transcription, then translates via googletrans.
+Bez podpory `SpeechRecognition` / `webkitSpeechRecognition` se rovnou spustí
+Google záloha. Při chybě rozpoznávací služby nebo alespoň 6 s výraznějšího audia
+bez výsledků po dobu 8 s se Web Speech zastaví. Již přijaté finaly se nejprve
+dopřeloží, potom se automaticky spustí Google. Během přechodu se nic nenahrává
+do skryté fronty; rozpracovaná řeč může chybět a v historii zůstane upozornění.
+Délka přechodu závisí na frontě finalů a dostupnosti Google, není bezešvý.
+Tlačítkem „Zrušit přepnutí“ lze automatický start zálohy zrušit.
 
-**ElevenLabs (server mode)** -- Same pattern as Deepgram but using the ElevenLabs Scribe v2 Realtime WebSocket API at `/ws/elevenlabs`.
+Pouhé ticho (`no-speech`) zálohu nespustí; běžně ukončený prázdný běh se
+obnoví. Zamítnutí mikrofonu/rozpoznávání se neobchází jinou službou. Chyba
+překladače nebo spojení se serverem také není důvod zapínat jiné STT.
 
-**ElevenLabs (browser mode)** -- The browser fetches a single-use token via `POST /api/elevenlabs/token`, connects directly to the ElevenLabs WS, and sends recognized text to `/ws` for translation (same flow as Web Speech).
+Stop u Web Speech zavolá `recognition.stop()` a až 3 s přijímá poslední finaly
+do `onend`. Teprve potom ukončí textový vstup a dopřeloží frontu. Pokud zůstane
+jen hypotéza, služba ohlásí chybu nebo nedoběhne včas, závěr je označen jako
+nepotvrzený. Hypotéza se nikdy nevydává za final. Při přepnutí na zálohu se
+statistiky nové relace vynulují; historie zůstane.
 
-## Quick Start
+Dostupnost i rychlost Web Speech závisí na prohlížeči a jeho službě. Provoz
+ověřujte v cílovém prohlížeči; pouhá existence API neznamená funkční backend.
+Viz [specifikace Web Speech](https://webaudio.github.io/web-speech-api/).
 
-### Prerequisites
+Rozpoznávač dostává již povolenou mikrofonní `MediaStreamTrack`; nemusí otevírat
+druhé snímání. Tuto variantu podporuje
+[Chrome od verze 135](https://developer.chrome.com/release-notes/135?hl=en).
+Starší implementace nepovinný argument ignorují a použijí výchozí mikrofon.
 
-- Python 3.10+ (uses `X | None` union syntax)
-- A microphone-capable browser (Chrome or Edge recommended for Web Speech)
-- API keys for Deepgram and/or ElevenLabs (optional -- Web Speech works without any)
+## Ovládání a živý náhled
 
-### Local Development
+Horní lišta obsahuje Start/Stop, fullscreen (ukončení také přes Esc), velikost
+textu 18–64 px, světlý/tmavý motiv, sbalení lišty a sledování posledního textu.
+Nejde o nastavení překladu: žádná volba modelu, jazyka nebo bufferu se nevrací.
+Do localStorage se ukládají pouze tyto prezentační preference, nikdy obsah.
+
+Průběžný EN/RU pár je trvale dostupný nahoře. Pod ním je nejnovější celý final,
+starší výsledky následují směrem dolů. Společné záhlaví EN/RU platí pro oba
+sloupce na desktopu i mobilu; u jednotlivých vět se hlavičky ani čísla neopakují.
+Průběžný panel nejdřív roste dolů do dostupné výšky obrazovky; historii zůstává
+malý posouvatelný pruh. Teprve když se text ani tak nevejde, oba jazyky se
+automaticky zmenší na největší společnou velikost, která se vejde. Přepočet
+reaguje i na změnu okna, fullscreen, sbalení lišty a ruční velikost písma.
+Automatické zmenšení platí jen pro interim, nemění uloženou volbu ani finaly.
+Po finalu, resetu nebo kratším náhledu se písmo vrací ke zvolené velikosti.
+Minimum je 14 px; mimořádně dlouhý text zůstane celý dostupný posouváním,
+nikdy se neodřízne. Vypnuté sledování textu se respektuje i při přepočtu.
+Rozpracovaný náhled se mění, final přejde do společné historie bez zkracování.
+Posunutí historie dolů vypne automatické sledování; nové výsledky potom zachovají
+rozečtené místo. Zaškrtnutím „Sledovat text“ se lze vrátit k nejnovějšímu finalu
+nahoře. U krátkých promluv může final předběhnout interim.
+Pokud interim selže, zůstane viditelné upozornění a mikrofon i finaly pokračují.
+
+Statistiky aktuální relace ukazují délku zachyceného audia, úroveň mikrofonu,
+počty zobrazených interim/final párů a počty STT hypotéz/finalů. Časy v ms:
+
+- **STT první:** první PCM rámec → první přepis, včetně úvodního ticha. Web
+  Speech se měří v prohlížeči, Google záloha na serveru; nejde o end-to-end
+  latenci každé věty.
+- **Překlad:** poslední Google překladový požadavek, včetně retry finalu.
+- **Čekání:** fronta a slučování před spuštěním vybraného překladu.
+- **Připojení:** WebSocket (u zálohy i příprava Google STT), bez povolování
+  mikrofonu a startu Web Speech; není RTT.
+
+Rozhraní používá atomic design bez dalšího frameworku: sdílené CSS tokeny,
+atomy tlačítek/ikon/statistik, molekuly jazykového páru a lištu jako organismus.
+Prezentační JavaScript je oddělený od životního cyklu audia.
+
+## Automatické dělení řeči v Google záloze
+
+Google automatické VAD je vypnuté. Začátky a konce úseků řídí server přes
+`activity_start` / `activity_end`, bez přerušování rozpracovaných odpovědí
+novým audiem (`NO_INTERRUPTION`). Nejde o ruční tlačítko ani novou volbu v UI.
+Server používá levné dělení z energie PCM: po alespoň 2 s
+řeči upřednostní 400ms pauzu, po 6 s stačí 200ms pauza. Nejpozději po 12 s
+souvislého vstupu odešle `activity_end`, aby nezůstával jeden stále
+rostoucí přepis. V hlučném nebo nepřerušovaném vstupu může tento pevný limit
+rozdělit i větu; jde o kompromis pro průběžné titulky, nikoli garanci latence
+odpovědi Googlu nebo bezchybného rozpoznání.
+
+Žádný audio rámec se nezahazuje, neopakuje ani uměle neprodlužuje. První
+`activity_start` předchází již prvnímu vzorku včetně ticha, takže se neodřezává
+začátek slova. Před otevřením dalšího úseku server vyčká na `generation_complete`
+předchozího úseku, nejvýše 1 s. Zachová pořadí čekajícího audia na témže spojení.
+Pokud potvrzení nepřijde, relace se zastaví s `google_timeout`; nepokračuje
+potichu s nefunkčním dělením. Celý odesílací krok má navíc timeout 2 s.
+Samotný `input_transcription` ani `turn_complete` toto čekání nezkracuje.
+Značky jsou výhradně serverové;
+prohlížeč dál posílá pouze PCM a Stop. Do historie se jako final ukládá jen
+autoritativní `input_transcription`, nikdy spekulativní interim. Toto chování
+vychází z [dokumentace ručního VAD](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe#manual-vad-push-to-talk).
+
+Nahrazuje hybridní `audio_stream_end`, při němž se v reálných testech občas
+přestaly vracet interimy, zatímco finaly pokračovaly. Pouhé přepnutí značek
+bez čekání nestačilo: další `activity_start` mohl předběhnout dokončení úseku
+a finaly se zpožďovaly. Dostupnost a latence skutečných výsledků nadále závisí
+na Google službě; místní testy nedokážou zaručit její bezchybný provoz.
+
+## Cena a limit relace
+
+Při Web Speech se platí jen textové překlady v Gemini, nikoli Google Live STT.
+Následující cena audia se uplatní pouze u zálohy.
+Live Transcribe stojí orientačně **$0.009 za minutu audia**, tedy přibližně
+**$0.09 za plnou desetiminutovou relaci**. K tomu se přičte textový překlad:
+
+| Model | Vstup / 1M tokenů | Výstup / 1M tokenů |
+|---|---:|---:|
+| `gemini-3.1-flash-lite` (interim) | $0.25 | $1.50 |
+| `gemini-3.5-flash-lite` (final) | $0.30 | $2.50 |
+
+Textová část bývá proti ceně audia malá, ale její přesná cena závisí na délce
+řeči a počtu změn interim přepisu. Aktuální ceny vždy ověřte v
+[oficiálním ceníku Gemini API](https://ai.google.dev/gemini-api/docs/pricing).
+
+Google omezuje jednu Live Transcribe session na **10 minut**. Server proto po
+9 minutách a 45 sekundách zastaví vstup a zahájí dokončování. Stejný ochranný
+limit platí pro textové relace Web Speech. Novou relaci lze
+spustit po uzavření té předchozí.
+
+Následující pravidla Stop platí pro **Google audio zálohu** (Web Speech viz výše).
+Po stisku Stop se ihned vypne mikrofon, tlačítko přejde na „Dokončuji…“ a
+už přijaté finaly se dopřeloží. Zcela prázdná relace (žádný odeslaný vzorek ani
+přijatý přepis) skončí rovnou bez `activity_end` a bez varování. Rozhoduje
+skutečný vstup, nikoli zaokrouhlený čas `00:00` nebo detekce ticha.
+
+U neprázdné relace Stop není potvrzení poslední promluvy. Odeslání posledního `activity_end` má timeout
+2 s a server potom přijímá výsledky napříč všemi tahy až 5 s, nikoli pouze do
+prvního finalu. `generation_complete` slouží jen k oddělení průběžných úseků,
+nikdy nepotvrzuje kompletní zpracování celého streamu při Stop.
+[Live Transcribe](https://ai.google.dev/gemini-api/docs/live-api/live-transcribe)
+nedokumentuje potvrzení zpracování všech odeslaných vzorků. Pokud Google po Stop
+spojení sám řádně neukončí, aplikace po uplynutí této lhůty ohlásí
+`transcription_incomplete`, dokončí již přijaté finální překlady a uzavře spojení
+kódem 1011. Neodešle úspěšné `ended`. Toto upozornění tedy může přijít i tehdy,
+když se poslední překlad zobrazil; úplnost nelze potvrdit pouhým tichem nebo
+jedním finalem.
+
+Nepotvrzený závěr se v UI zobrazuje jako kompaktní žluté upozornění, nejvýše
+jednou za relaci, se stavem „Zastaveno · závěr nepotvrzen“. Hotové překlady
+zůstávají viditelné. Po ukončení se skryje prázdné tělo interim panelu;
+při dalším spuštění se opět otevře. Samotné zavření spojení bez `ended` po
+odeslaném audiu nepovažuje prohlížeč za úspěšné dokončení Stop.
+
+Pokud po doběhnutí přijatých finalů zbývá průběžný náhled, uloží se do žlutého
+upozornění jako **nepotvrzený překlad**, aby nezmizel. Nezvyšuje počet finalů
+a není vydáván za dokončený výsledek. Pozdější final přijatý ještě během
+dokončování náhled nahradí, takže se nearchivuje dvakrát.
+
+Odpojení prohlížeče ruší rozpracované placené požadavky i během dokončování,
+bez dalšího retry. Ukončování má navíc celkový deadline zahrnující odeslání Stop,
+příjem a maximální dobu dokončení omezené fronty finalů. Chybějící finální
+překlad zůstává označený v historii i po dalších úspěšných výsledcích; při nové
+relaci se čistí pouze spekulativní interim, nikoli historie.
+
+## Spuštění
+
+Produkční a CI runtime: Python 3.12. Dále je potřeba Google Gemini API klíč;
+pro kompletní vývojové testy také Node.js 24 (bez npm závislostí).
 
 ```bash
-# Clone the repository
-git clone https://github.com/Rhiz3K/realtime-stt-translator.git
-cd realtime-stt-translator
-
-# Create virtual environment
 python -m venv .venv
-source .venv/bin/activate   # Linux/macOS
-# .venv\Scripts\activate    # Windows
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Configure environment
+source .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
 cp .env.example .env
-# Edit .env — at minimum set APP_PASSWORD
+```
 
-# Start the server
+V `.env` nastavte alespoň:
+
+```dotenv
+GEMINI_API_KEY=...
+APP_PASSWORD=...
+AUTH_SECRET=...
+```
+
+Potom spusťte:
+
+```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Open [http://localhost:8000](http://localhost:8000) and enter your password.
+Aplikace je na `http://localhost:8000`. Mimo localhost vyžaduje přístup k
+mikrofonu HTTPS.
 
-### Docker
+## Konfigurace
 
-```bash
-docker build -t live-translator .
-docker run -p 8000:8000 --env-file .env live-translator
-```
+STT a překlad nemají žádné konfigurovatelné volby. Podporované proměnné jsou
+pouze přístupové a provozní:
 
-Or run with inline environment variables:
-
-```bash
-docker run -p 8000:8000 \
-  -e APP_PASSWORD=your-secret \
-  -e ENABLED_ENGINES=webspeech,deepgram \
-  -e DEEPGRAM_API_KEY=your-key \
-  live-translator
-```
-
-## Configuration
-
-### Environment Variables
-
-Copy [`.env.example`](.env.example) and edit to taste. All variables have sensible defaults except `APP_PASSWORD`.
-
-#### Authentication
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `APP_PASSWORD` | Yes\* | -- | Login password. Required when `AUTH_ENABLED=true`. |
-| `AUTH_ENABLED` | No | `true` | Set `false` to skip login (useful behind VPN or reverse proxy auth). |
-| `AUTH_SECRET` | No | `APP_PASSWORD` | Separate HMAC signing secret for auth tokens. **Recommended for production.** |
-| `AUTH_COOKIE_NAME` | No | `srlt_auth` | Name of the auth cookie. |
-| `AUTH_TOKEN_TTL_SECONDS` | No | `43200` (12 h) | Auth token time-to-live. |
-| `AUTH_COOKIE_SECURE` | No | Auto-detect | Force `Secure` flag on cookies. Set `true` behind HTTPS reverse proxy. |
-
-#### Origins
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `ALLOWED_ORIGINS` | No | -- | Comma-separated allowed WebSocket origins. If empty, origin host must match request Host header. |
-
-#### STT Engines
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `ENABLED_ENGINES` | No | `webspeech` | Comma-separated list: `webspeech`, `whisper`, `nemotron`, `deepgram`, `elevenlabs`. Disabled engines appear grayed out in the UI. (`nemotron` requires building the model first — see [app/static/nemotron/README.md](app/static/nemotron/README.md).) |
-| `NEMOTRON_AUTO_PREPARE` | No | `true` | When `nemotron` is enabled, create `app/static/nemotron/models` and build missing model assets in the background on container start. First run downloads ~2.6 GB and writes ~1.3 GB. Set `false` if you mount prebuilt assets and do not want automatic generation. |
-| `NEMOTRON_PREPARE_TIMEOUT_SECONDS` | No | `1800` | Timeout for the Nemotron model preparation subprocess. Set `0` to disable, or increase it for slow disks/network. |
-| `DEEPGRAM_API_KEY` | For Deepgram | -- | API key from [console.deepgram.com](https://console.deepgram.com/) |
-| `DEEPGRAM_RESULT_QUEUE_SIZE` | No | `100` | Internal queue size for Deepgram transcription results. |
-| `ELEVENLABS_API_KEY` | For ElevenLabs | -- | API key from [elevenlabs.io](https://elevenlabs.io/app/settings/api-keys) |
-
-#### Translation
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `MAX_TEXT_LENGTH` | No | `5000` | Maximum accepted input text length per WebSocket message. |
-| `TRANSLATE_TIMEOUT_SECONDS` | No | `10` | Timeout for a single googletrans call (seconds). |
-
-### Engine Selection
-
-Engines are enabled via the `ENABLED_ENGINES` environment variable:
-
-```bash
-# Browser-only, no API keys (Web Speech + local Whisper)
-ENABLED_ENGINES=webspeech,whisper
-
-# Browser-only with the on-device Nemotron streaming model (build the model first)
-ENABLED_ENGINES=webspeech,nemotron
-NEMOTRON_AUTO_PREPARE=true
-NEMOTRON_PREPARE_TIMEOUT_SECONDS=1800
-
-# All engines
-ENABLED_ENGINES=webspeech,whisper,nemotron,deepgram,elevenlabs
-
-# Deepgram + ElevenLabs only
-ENABLED_ENGINES=deepgram,elevenlabs
-```
-
-Disabled engines appear in the UI dropdown but are grayed out and cannot be selected.
-
-## API Reference
-
-### HTTP Endpoints
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| `GET` | `/` | Yes\* | Main UI. Renders login form if not authenticated. |
-| `GET` | `/health` | No | Health check. Returns `{"status": "ok"}`. |
-| `GET` | `/deepgram` | -- | Legacy redirect to `/`. |
-| `POST` | `/login` | No | Form login (`password`, `next`). Sets auth cookie. Rate-limited. |
-| `GET` | `/api/translate/languages` | Yes\* | Lists available translation languages. |
-| `POST` | `/api/elevenlabs/token` | Yes\* | Creates single-use ElevenLabs Scribe token. Accepts optional `{"api_key": "..."}` body. |
-
-\*Auth is required only when `AUTH_ENABLED=true` (default).
-
-### WebSocket Endpoints
-
-| Path | Input | Description |
+| Proměnná | Výchozí hodnota | Význam |
 |---|---|---|
-| `/ws` | JSON text messages | Translates text (Web Speech, local Whisper, local Nemotron, and ElevenLabs browser mode). |
-| `/ws/deepgram` | Binary PCM audio | Streams audio to Deepgram for STT + translation. |
-| `/ws/elevenlabs` | Binary PCM audio | Streams audio to ElevenLabs for STT + translation. |
+| `GEMINI_API_KEY` | — | Povinný serverový Google Gemini API klíč. |
+| `APP_PASSWORD` | — | Heslo aplikace, pokud je přihlášení zapnuté. |
+| `AUTH_ENABLED` | `true` | `false` použijte jen za důvěryhodnou autentizační proxy. |
+| `AUTH_SECRET` | `APP_PASSWORD` | HMAC podpis cookies; v produkci použijte samostatný náhodný secret. |
+| `AUTH_COOKIE_NAME` | `translator_auth` | Název autentizační cookie. |
+| `AUTH_TOKEN_TTL_SECONDS` | `43200` | Platnost přihlášení v sekundách. |
+| `AUTH_COOKIE_SECURE` | podle schématu | V produkci za HTTPS nastavte `true`. |
+| `ALLOWED_ORIGINS` | stejný host | Volitelný seznam přesných WebSocket originů oddělený čárkou. |
+| `PORT` | `8000` | Port použitý Docker startovacím příkazem. |
+| `FORWARDED_ALLOW_IPS` | Uvicorn default | Důvěryhodné proxy pro `X-Forwarded-*`. |
 
-All WebSocket endpoints require a valid auth cookie and matching origin header (when `AUTH_ENABLED=true`).
+## WebSocket protokol
 
-### WebSocket Message Format
+Jediný audio endpoint je `WS /ws/audio`. Prohlížeč posílá binární raw PCM16 LE,
+mono, 16 kHz v interně pevných 100ms blocích. Při zastavení pošle pouze:
 
-**Client -> Server** (`/ws`):
-
-```jsonc
-// Session config (optional, sent once at start)
-{"type": "config", "translate": {"src": "cs", "dests": ["en", "ru"]}}
-
-// Text messages
-{"type": "interim", "text": "Ahoj svete", "src": "cs", "dests": ["en", "ru"]}
-{"type": "final",   "text": "Ahoj svete", "src": "cs", "dests": ["en", "ru"]}
-
-// Keepalive
-{"type": "ping"}
+```json
+{"type":"stop"}
 ```
 
-**Server -> Client**:
+Server odpovídá stavem a překlady:
 
-```jsonc
-// Translation result
-{
-  "type": "final",
-  "original": "Ahoj svete",
-  "dests": ["en", "ru"],
-  "translations": {"en": "Hello world", "ru": "Privet mir"}
-}
-
-// Error
-{"error": "translation_failed"}
-
-// Keepalive response
-{"type": "pong"}
+```json
+{"type":"ready"}
+{"type":"telemetry","kind":"interim","stage":"translating","hypotheses":3,"finals_received":0,"first_stt_ms":850,"queue_ms":350}
+{"type":"interim","en":"Hello","ru":"Здравствуйте"}
+{"type":"telemetry","kind":"interim","stage":"translated","hypotheses":3,"finals_received":0,"first_stt_ms":850,"queue_ms":350,"translation_ms":450}
+{"type":"final","en":"Hello.","ru":"Здравствуйте."}
+{"type":"ended"}
 ```
 
-**Client -> Server** (`/ws/deepgram`, `/ws/elevenlabs`):
+Chyby mají stabilní kód bez detailů nebo API klíče:
 
-The first message can optionally be a JSON config:
-
-```jsonc
-{
-  "type": "config",
-  "deepgram": {"language": "cs", "interim_results": true, "punctuate": true},
-  "translate": {"src": "cs", "dests": ["en", "ru"]},
-  "translate_interim": false
-}
+```json
+{"type":"error","code":"google_unavailable","recoverable":true}
 ```
 
-All subsequent messages are raw binary PCM audio (16-bit, 16 kHz, mono).
+Po terminální chybě mohou dříve přijaté finaly ještě doběhnout před uzavřením.
+`translation_failed` označuje jeden chybějící final a relaci neukončuje.
+`interim_translation_failed` označuje neúspěšný náhled, neukončuje mikrofon a
+nemá retry. `transcription_incomplete` označuje neověřený konec vstupu.
+`telemetry` neobsahuje přepis ani klíče; časy, které nejsou změřené, chybí nebo
+jsou `null`. Zprávy EN/RU zůstávají společné a beze změny.
 
-## Testing
+## Diagnostické logy v Coolify
+
+Kontejner zapisuje při výchozím spuštění řádky `translator {JSON}` přes logger
+Uvicornu (INFO, chyby WARNING). Nevyžadují nové env vars ani SDK DEBUG logování.
+Každá relace má náhodné serverové `session_id`, každý vybraný překlad `work_id`.
+Čas `timestamp` je vždy UTC; čas zobrazený Coolify může používat jinou zónu.
+
+- `session_open`, `session_ready`, `session_stop_requested`,
+  `session_disconnect`, `session_close_requested`, `session_close`: životní
+  cyklus, cesta `web_speech` / `google_audio`, close kód a výsledek ukončení.
+- `stt_progress`: počty přijatých přepisů a délka vstupu ve znacích. První přepis
+  a každý final jsou viditelné; interim souhrn nejvýše jednou za 5 s.
+- `translation_started`, `translation_succeeded`, `translation_failed`,
+  `translation_cancelled`: vybraný model, čekání ve frontě, délka požadavku,
+  čekající finaly a zrušení například kvůli novému finalu nebo ukončení relace.
+- `translation_attempt_failed`, `translation_retry`: jednotlivé pokusy,
+  HTTP status (např. 429/503), timeout nebo validace JSON. U neplatné odpovědi
+  se může objevit bezpečný `finish_reason`, např. `MAX_TOKENS`.
+- `session_error`: stejný bezpečný chybový kód jako v prohlížeči. Závěrečný
+  `session_close` obsahuje počty přijatých, spuštěných, úspěšných, neúspěšných
+  a zrušených překladů i retry. `completed` znamená dokončené ukončení relace,
+  nikoli záruku úspěchu všech překladů; zkontrolujte také počty selhání.
+
+`first_transcript_ms_since_session` měří čas od otevření serverové relace,
+nikoli od začátku řeči. `first_stt_ms` je na serveru dostupné pouze u Google
+audio zálohy. `audio_bytes` počítá PCM pokusně předané Google záloze (nepotvrzuje
+jeho zpracování); na Web Speech cestě je vždy nula. Úspěšný překlad v logu
+znamená odeslání do WebSocketu, nikoli potvrzené vykreslení na klientovi.
+`timeout_ms` je limit jednoho pokusu; `translation_ms` u finalu zahrnuje
+i případný retry. Zrušený požadavek negarantuje nulovou cenu na straně Googlu.
+
+Logy neobsahují přepisy, překlady, audio, cookies, klíče, celé providerové
+odpovědi ani texty výjimek. Povolené jsou jen pevné kódy a číselné metriky.
+Chyby browserové služby Web Speech a kliknutí na Stop se neposílají novým
+diagnostickým protokolem: server vidí přepisy, doručený Stop a odpojení,
+neumí ale z nich s jistotou určit důvod chyby uvnitř prohlížeče. Pro tento
+případ je stále důležitý screenshot hlášky/statistik nebo konzole prohlížeče.
+Historické události před nasazením této diagnostiky nelze zpětně doplnit.
+
+## Docker
 
 ```bash
-# Install dev dependencies
-pip install -r requirements-dev.txt
+docker build -t czech-live-translator .
+docker run --rm --env-file .env -p 8000:8000 czech-live-translator
+```
 
-# Run all tests
-pytest
+Kontejner běží pod neprivilegovaným uživatelem. `GET /health/live` ověřuje běh
+procesu a `GET /health/ready` vrací 200 pouze s použitelnou Google a auth
+konfigurací. Docker `HEALTHCHECK` používá `/health/ready`.
 
-# Verbose output
-pytest -vv
+V Coolify vyberte build pack **Dockerfile**, soubor `/Dockerfile` a port `8000`.
+Pokud nastavujete vlastní Healthcheck v Coolify, použijte typ **CMD** a příkaz
+`python -m app.healthcheck` (interval 30 s, timeout 5 s, start period 10 s,
+3 pokusy). Kontrola používá pouze Python a runtime `PORT`; HTTP kontrola z UI
+Coolify vyžaduje `curl` nebo `wget`, které tento malý image neobsahuje.
 
-# Run with coverage report
-pytest --cov=app --cov-report=term-missing
+Za reverzní proxy povolte WebSocket upgrade, používejte HTTPS a správně nastavte
+`FORWARDED_ALLOW_IPS` i `ALLOWED_ORIGINS`.
 
-# Run a specific test
-pytest tests/test_main.py::test_ws_translates_text
+## Kontroly
 
-# Run tests matching a pattern
-pytest -k translate
-
-# Quick syntax check (no execution)
+```bash
 python -m compileall app tests
+pytest
+pytest --cov=app --cov-report=term-missing
+node --test tests/frontend-runtime.test.cjs
+pip-audit -r requirements.txt
+docker build --check .
+docker build .
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full development workflow and known test issues.
-
-## Deployment
-
-### Docker Compose
-
-```yaml
-services:
-  live-translator:
-    build: .
-    ports:
-      - "8000:8000"
-    environment:
-      APP_PASSWORD: ${APP_PASSWORD}
-      AUTH_SECRET: ${AUTH_SECRET}
-      ENABLED_ENGINES: webspeech,deepgram,elevenlabs
-      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY}
-      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY}
-    restart: unless-stopped
-```
-
-### Coolify
-
-1. Create a new service pointing to the GitHub repository.
-2. Set environment variables in the Coolify dashboard (see [Configuration](#configuration)).
-3. Deploy. The `Dockerfile` includes a `HEALTHCHECK` that Coolify uses automatically.
-
-If `ENABLED_ENGINES` contains `nemotron`, the container starts Uvicorn immediately
-and runs `python -m app.nemotron_assets` in the background. That helper creates
-`app/static/nemotron/models` and, when any required model file is missing, runs
-`scripts/prepare_nemotron_onnx.py`. The first run downloads ~2.6 GB, writes ~1.3
-GB, and needs enough temporary disk and memory to convert the encoder. The prepare
-subprocess times out after `NEMOTRON_PREPARE_TIMEOUT_SECONDS` (default 1800
-seconds; `0` disables it). The rest of the app remains reachable while the assets
-are being prepared; the Nemotron engine is usable once the model files are present.
-For stable redeploys, mount `app/static/nemotron/models` as persistent storage, or
-leave the generated files in the image/container storage if your Coolify setup
-preserves them across rebuilds.
-
-### Behind a Reverse Proxy
-
-When running behind nginx, Caddy, or similar:
-
-1. Set `AUTH_COOKIE_SECURE=true` if the proxy terminates TLS.
-2. Set `ALLOWED_ORIGINS=https://your-domain.com` to restrict WebSocket origins.
-3. Ensure the proxy forwards `Host`, `Origin`, and `X-Forwarded-For` headers.
-4. Enable WebSocket proxying for `/ws`, `/ws/deepgram`, and `/ws/elevenlabs`.
-5. For local Whisper: serve over HTTPS (microphone and WebGPU require a secure context) and pass the app's `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` headers through unmodified. If the proxy strips them, Whisper still works but loses the faster multi-threaded CPU path.
-
-Example nginx location block:
-
-```nginx
-location / {
-    proxy_pass http://127.0.0.1:8000;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-}
-
-location ~ ^/ws {
-    proxy_pass http://127.0.0.1:8000;
-    proxy_http_version 1.1;
-    proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_read_timeout 86400;
-}
-```
-
-## Security
-
-- **Authentication** -- HMAC-SHA256 signed tokens in `httpOnly` cookies with configurable TTL.
-- **Login rate limiting** -- 10 attempts per 60 seconds per IP (in-memory).
-- **CSRF protection** -- Origin/Referer validation on login form submissions.
-- **Content Security Policy** -- Restricts script sources, frame ancestors, and connect targets.
-- **Cross-origin isolation** -- `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` headers (also enable multi-threaded WASM for local Whisper).
-- **WebSocket origin check** -- Validates `Origin` header against `Host` or `ALLOWED_ORIGINS`.
-- **Safe redirects** -- `sanitize_next_path` prevents open redirects after login.
-- **No secrets in logs** -- Passwords and API keys are never logged.
-
-For vulnerability reporting, please see [SECURITY.md](SECURITY.md).
-
-## Roadmap
-
-The following improvements are planned or under consideration. Contributions welcome!
-
-- [ ] **Add CI pipeline** -- GitHub Actions workflow for linting, testing, and Docker build
-- [ ] **Internationalize the UI** -- currently Czech labels are hardcoded in templates
-- [ ] **Session recording/export** -- save transcriptions and translations to a downloadable file
-
-### Optional Future Improvements
-
-These items would improve the project but are not blocking. They make great first contributions:
-
-- [ ] **Pin dependency versions** in `requirements.txt` -- currently unpinned, which can cause breakage on fresh installs when upstream packages release breaking changes
-- [ ] **Expand test coverage** -- add tests for:
-  - ElevenLabs WebSocket happy-path
-  - `/api/translate/languages` endpoint
-  - `sanitize_next_path` edge cases
-  - WebSocket config message handling
-  - `MAX_TEXT_LENGTH` enforcement
-  - Auth token expiry
-- [ ] **Extract duplicated AudioWorklet PCM processor** code into a shared JavaScript constant -- the same processor is currently inlined in three places (Deepgram, ElevenLabs server mode, ElevenLabs browser mode)
-- [ ] **Consider `google-cloud-translate` or `deepl` for production translation** -- the current `googletrans` library uses an unofficial API that can be slow (1--3 s per call) and occasionally breaks; a paid translation API would be more reliable for production deployments
-
-## Contributing
-
-Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a pull request.
-
-This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.md).
-
-## Support
-
-See [SUPPORT.md](SUPPORT.md).
-
-## License
-
-This project is licensed under the [MIT License](LICENSE).
-
----
-
-Release history: [CHANGELOG.md](CHANGELOG.md).
-
-Made with care by [Rhiz3K](https://github.com/Rhiz3K)
+CI provádí audit runtime závislostí, pytest (včetně Node regresí nad skutečným
+prezentačním a audio skriptem s náhradami browser API), validaci Dockerfile a sestavení
+produkčního obrazu. Tyto testy nevolají placené Google API a nenahrazují ověření
+skutečného mikrofonu a sítě v prohlížeči.

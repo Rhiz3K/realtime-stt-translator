@@ -1,571 +1,1406 @@
-import re
+import asyncio
+import json
+import logging
+import threading
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
+from starlette.websockets import WebSocketDisconnect
 
-import app.main as main
+from app import google_audio, main
 
 
-@pytest.fixture()
-def client(monkeypatch):
-    monkeypatch.setattr(main, "APP_PASSWORD", "test-password")
+def _receive_app_message(websocket):
+    """Existing lifecycle assertions ignore additive, separately tested telemetry."""
+    while (message := websocket.receive_json()).get("type") == "telemetry":
+        pass
+    return message
+
+
+def _event(*, interim=None, final=None, turn_complete=False):
+    return SimpleNamespace(
+        server_content=SimpleNamespace(
+            interim_input_transcription=(
+                SimpleNamespace(text=interim) if interim is not None else None
+            ),
+            input_transcription=(
+                SimpleNamespace(text=final) if final is not None else None
+            ),
+            turn_complete=turn_complete,
+            generation_complete=turn_complete,
+        )
+    )
+
+
+class FakeGoogleSession:
+    def __init__(self):
+        self.sent = []
+        self.turns = asyncio.Queue()
+        self.closed = False
+        self.eof_on_stop = True
+
+    async def send_realtime_input(self, **kwargs):
+        self.sent.append(kwargs)
+        if kwargs.get("audio") is not None:
+            await self.turns.put([_event(interim="ahoj")])
+        if kwargs.get("activity_end") is not None:
+            await self.turns.put([_event(final="ahoj", turn_complete=True)])
+            if self.eof_on_stop:
+                await self.turns.put(main.errors.APIError(1000, "Normal closure"))
+
+    def receive(self):
+        async def one_turn():
+            turn = await self.turns.get()
+            if isinstance(turn, BaseException):
+                raise turn
+            for item in turn:
+                yield item
+
+        return one_turn()
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeConnect:
+    def __init__(self, owner):
+        self.owner = owner
+
+    async def __aenter__(self):
+        if self.owner.connect_hangs:
+            await asyncio.Event().wait()
+        if self.owner.connect_error:
+            raise self.owner.connect_error
+        return self.owner.session
+
+    async def __aexit__(self, *_):
+        if self.owner.exit_hangs:
+            await asyncio.Event().wait()
+        self.owner.session.closed = True
+
+
+class FakeLive:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def connect(self, **kwargs):
+        self.owner.connect_calls.append(kwargs)
+        return FakeConnect(self.owner)
+
+
+class FakeModels:
+    def __init__(self, owner):
+        self.owner = owner
+
+    async def generate_content(self, **kwargs):
+        self.owner.translation_calls.append(kwargs)
+        if self.owner.translation_release is not None:
+            self.owner.translation_started.set()
+            try:
+                while not self.owner.translation_release.is_set():
+                    await asyncio.sleep(0.001)
+            except asyncio.CancelledError:
+                self.owner.translation_cancelled.set()
+                raise
+        text = kwargs["contents"]
+        return SimpleNamespace(parsed={"en": f"EN:{text}", "ru": f"RU:{text}"})
+
+
+class FakeAsyncClient:
+    def __init__(self, owner):
+        self.live = FakeLive(owner)
+        self.models = FakeModels(owner)
+        self.owner = owner
+
+    async def aclose(self):
+        self.owner.client_closed = True
+        self.owner.closed_event.set()
+
+
+class FakeGoogleClient:
+    def __init__(self, *, connect_error=None, connect_hangs=False, exit_hangs=False):
+        self.session = FakeGoogleSession()
+        self.connect_calls = []
+        self.translation_calls = []
+        self.client_closed = False
+        self.closed_event = threading.Event()
+        self.connect_error = connect_error
+        self.connect_hangs = connect_hangs
+        self.exit_hangs = exit_hangs
+        self.translation_started = threading.Event()
+        self.translation_cancelled = threading.Event()
+        self.translation_release = None
+        self.aio = FakeAsyncClient(self)
+
+
+@pytest.fixture(autouse=True)
+def clean_login_limiter():
+    main._login_attempts.clear()
+    yield
+    main._login_attempts.clear()
+
+
+@pytest.fixture
+def open_client(monkeypatch):
+    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "test-google-key")
     monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
+    with TestClient(main.app) as client:
+        yield client
+
+
+@pytest.fixture
+def google_client(monkeypatch):
+    fake = FakeGoogleClient()
+    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "test-google-key")
+    monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
+    monkeypatch.setattr(main, "_create_google_client", lambda: fake)
+    monkeypatch.setattr(google_audio, "INTERIM_DEBOUNCE_SECONDS", 0.001)
+    monkeypatch.setattr(google_audio, "INTERIM_MIN_INTERVAL_SECONDS", 0.0)
+    with TestClient(main.app) as client:
+        yield client, fake
+
+
+def _diagnostic_records(caplog):
+    return [
+        json.loads(record.getMessage().removeprefix("translator "))
+        for record in caplog.records
+        if record.getMessage().startswith("translator ")
+    ]
+
+
+def test_translation_diagnostics_cover_the_real_ws_path_without_content(
+    google_client, caplog
+):
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    client, fake = google_client
+    private_text = "PRIVATE_TRANSCRIPT_CANARY"
+    with client.websocket_connect(
+        "/ws/transcript",
+        headers={"origin": "http://testserver", "cookie": "PRIVATE_COOKIE_CANARY"},
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "interim", "text": private_text})
+        assert _receive_app_message(ws)["type"] == "interim"
+        ws.send_json({"type": "final", "text": private_text})
+        ws.send_json({"type": "stop"})
+        assert _receive_app_message(ws)["type"] == "final"
+        assert _receive_app_message(ws) == {"type": "ended"}
+    data = _diagnostic_records(caplog)
+    assert len({row["session_id"] for row in data}) == 1
+    assert data[0]["event"] == "session_open"
+    assert any(row["event"] == "session_ready" for row in data)
+    summary = data[-1]
+    assert summary["event"] == "session_close"
+    assert summary["outcome"] == "completed"
+    assert summary["stop_requested"] is True
+    assert summary["interim_received"] == summary["interim_succeeded"] == 1
+    assert summary["final_received"] == summary["final_succeeded"] == 1
+    assert summary["audio_bytes"] == 0
+    successes = [row for row in data if row["event"] == "translation_succeeded"]
+    assert len(successes) == 2
+    assert all(row["translation_ms"] >= 0 and row["queue_ms"] >= 0 for row in successes)
+    assert all(
+        value not in caplog.text
+        for value in [
+            private_text,
+            "PRIVATE_COOKIE_CANARY",
+            "test-google-key",
+            "test-secret",
+        ]
+    )
+    assert fake.connect_calls == []
+
+
+@pytest.mark.parametrize("path", ["/ws/audio", "/ws/transcript"])
+def test_empty_and_rejected_sessions_are_visible_without_sdk_calls(
+    google_client, caplog, path
+):
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    client, fake = google_client
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(
+            path, headers={"origin": "http://PRIVATE_ORIGIN_CANARY"}
+        ):
+            pass
+    rejected = _diagnostic_records(caplog)[-1]
+    assert rejected["outcome"] == "auth_rejected"
+    assert fake.connect_calls == []
+    assert "PRIVATE_ORIGIN_CANARY" not in caplog.text
+    caplog.clear()
+    with client.websocket_connect(path, headers={"origin": "http://testserver"}) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "stop"})
+        assert _receive_app_message(ws) == {"type": "ended"}
+    summary = _diagnostic_records(caplog)[-1]
+    assert summary["outcome"] == "completed"
+    assert summary["interim_received"] == summary["final_received"] == 0
+    assert summary["stt"] == ("google_audio" if path == "/ws/audio" else "web_speech")
+    assert fake.translation_calls == []
+
+
+def test_disconnect_logs_cancelled_paid_work_and_not_a_success(google_client, caplog):
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    client, fake = google_client
+    fake.translation_release = threading.Event()
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "final", "text": "PRIVATE_CANCELLED_CANARY"})
+        assert fake.translation_started.wait(2)
+        ws.send_json({"type": "stop"})
+        ws.close(code=1000, reason="PRIVATE_CLOSE_REASON_CANARY")
+    assert fake.translation_cancelled.wait(2)
+    data = _diagnostic_records(caplog)
+    assert data[-1]["outcome"] == "client_disconnect"
+    assert data[-1]["final_cancelled"] == 1
+    assert data[-1]["final_succeeded"] == 0
+    assert "PRIVATE_CANCELLED_CANARY" not in caplog.text
+    assert "PRIVATE_CLOSE_REASON_CANARY" not in caplog.text
+
+
+def test_protocol_failure_logs_only_the_sanitized_code(google_client, caplog):
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    client, _ = google_client
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json(
+            {"type": "PRIVATE_MESSAGE_CANARY", "text": "PRIVATE_CONTENT_CANARY"}
+        )
+        assert _receive_app_message(ws)["code"] == "invalid_message"
+        with pytest.raises(WebSocketDisconnect):
+            _receive_app_message(ws)
+    data = _diagnostic_records(caplog)
+    assert data[-1]["outcome"] == "terminal_error"
+    assert any(row.get("error_code") == "invalid_message" for row in data)
+    assert "PRIVATE_MESSAGE_CANARY" not in caplog.text
+    assert "PRIVATE_CONTENT_CANARY" not in caplog.text
+
+
+def test_liveness_does_not_depend_on_google_configuration(monkeypatch):
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "")
+    with TestClient(main.app) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        assert client.get("/health/live").json() == {"status": "ok"}
+
+
+def test_web_speech_translates_both_languages_without_opening_google_stt(google_client):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "interim", "text": "dobrý"})
+        assert _receive_app_message(ws) == {
+            "type": "interim",
+            "en": "EN:dobrý",
+            "ru": "RU:dobrý",
+        }
+        ws.send_json({"type": "final", "text": "Dobrý den."})
+        ws.send_json({"type": "final", "text": "Dobrý den."})
+        ws.send_json({"type": "stop"})
+        for _ in range(2):
+            assert _receive_app_message(ws) == {
+                "type": "final",
+                "en": "EN:Dobrý den.",
+                "ru": "RU:Dobrý den.",
+            }
+        assert _receive_app_message(ws) == {"type": "ended"}
+    assert fake.connect_calls == []
+    assert fake.client_closed
+    assert [call["model"] for call in fake.translation_calls] == [
+        google_audio.INTERIM_TRANSLATION_MODEL,
+        google_audio.FINAL_TRANSLATION_MODEL,
+        google_audio.FINAL_TRANSLATION_MODEL,
+    ]
+
+
+def test_empty_web_speech_stop_does_not_call_any_google_api(google_client):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "stop"})
+        assert _receive_app_message(ws) == {"type": "ended"}
+    assert fake.connect_calls == fake.translation_calls == []
+
+
+@pytest.mark.parametrize(
+    "payload,code",
+    [
+        (None, "invalid_message"),
+        ([], "invalid_message"),
+        ({"type": "config", "lang": "en-US"}, "invalid_message"),
+        ({"type": "final", "text": ""}, "invalid_message"),
+        ({"type": "final", "text": 5}, "invalid_message"),
+        ({"type": "interim", "text": "x", "model": "other"}, "invalid_message"),
+        (
+            {"type": "final", "text": "x" * (google_audio.MAX_TRANSCRIPT_CHARS + 1)},
+            "transcript_too_large",
+        ),
+    ],
+)
+def test_web_speech_validates_protocol_before_paid_translation(
+    google_client, payload, code
+):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json(payload)
+        assert _receive_app_message(ws)["code"] == code
+        with pytest.raises(WebSocketDisconnect):
+            _receive_app_message(ws)
+    assert fake.connect_calls == fake.translation_calls == []
+
+
+def test_web_speech_rejects_binary_audio(google_client):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_bytes(b"\0\0")
+        assert _receive_app_message(ws)["code"] == "invalid_message"
+    assert fake.connect_calls == fake.translation_calls == []
+
+
+@pytest.mark.parametrize(
+    "origin,authenticated",
+    [
+        ("https://evil.example", True),
+        (None, True),
+        ("http://testserver", False),
+    ],
+)
+def test_web_speech_checks_auth_and_origin_before_accept(
+    google_client, monkeypatch, origin, authenticated
+):
+    client, fake = google_client
     monkeypatch.setattr(main, "AUTH_ENABLED", True)
-    monkeypatch.setattr(main, "ENABLED_ENGINES", {"webspeech", "whisper", "nemotron", "deepgram", "elevenlabs"})
-    return TestClient(main.app)
-
-
-def _assert_login_h1(html: str) -> None:
-    assert re.search(r"<h1[^>]*>Sign in</h1>", html)
-
-
-def test_get_index_requires_password(client):
-    resp = client.get("/")
-    assert resp.status_code == 200
-    _assert_login_h1(resp.text)
-    assert "Incorrect password" not in resp.text
-
-
-def test_get_index_wrong_password_shows_error(client):
-    resp = client.get("/?pwd=wrong")
-    assert resp.status_code == 200
-    _assert_login_h1(resp.text)
-    assert "Incorrect password" in resp.text
-
-
-def test_get_index_correct_password_serves_index_html(client):
-    resp = client.get("/?pwd=test-password", follow_redirects=False)
-    assert resp.status_code == 303
-
-    resp = client.get("/")
-    assert resp.status_code == 200
-    assert "<title>Live Translator</title>" in resp.text
-
-
-def test_get_deepgram_always_redirects_to_index(client):
-    """The /deepgram legacy endpoint now always redirects to /."""
-    resp = client.get("/deepgram", follow_redirects=False)
-    assert resp.status_code == 303
-    assert resp.headers.get("location") == "/"
-
-
-class _FakeTranslation:
-    def __init__(self, text: str):
-        self.text = text
-
-
-def test_ws_translates_text(client, monkeypatch):
-    class FakeAsyncTranslator:
-        def __init__(self):
-            self.calls = []
-
-        async def translate(self, text, src, dest):
-            self.calls.append((text, src, dest))
-            return _FakeTranslation(f"{dest}:{text}")
-
-    fake_translator = FakeAsyncTranslator()
-    monkeypatch.setattr(main, "Translator", lambda: fake_translator)
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
-        ws.send_text("Ahoj")
-        data = ws.receive_json()
-
-    assert data == {"original": "Ahoj", "en": "en:Ahoj", "ru": "ru:Ahoj"}
-    assert fake_translator.calls == [("Ahoj", "cs", "en"), ("Ahoj", "cs", "ru")]
-
-
-def test_ws_typed_translates_single_dest(client, monkeypatch):
-    class FakeAsyncTranslator:
-        def __init__(self):
-            self.calls = []
-
-        async def translate(self, text, src, dest):
-            self.calls.append((text, src, dest))
-            return _FakeTranslation(f"{dest}:{text}")
-
-    fake_translator = FakeAsyncTranslator()
-    monkeypatch.setattr(main, "Translator", lambda: fake_translator)
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
-        ws.send_json({"type": "config", "translate": {"src": "cs", "dests": ["en"]}})
-        ws.send_json({"type": "final", "text": "Ahoj", "src": "cs", "dests": ["en"]})
-        data = ws.receive_json()
-
-    assert data["type"] == "final"
-    assert data["original"] == "Ahoj"
-    assert data["dests"] == ["en"]
-    assert data["translations"] == {"en": "en:Ahoj"}
-    assert isinstance(data.get("timing", {}), dict)
-    assert fake_translator.calls == [("Ahoj", "cs", "en")]
-
-
-def test_ws_empty_text_does_not_call_translator(client, monkeypatch):
-    class FakeAsyncTranslator:
-        async def translate(self, *_args, **_kwargs):
-            raise AssertionError("translate should not be called for empty input")
-
-    monkeypatch.setattr(main, "Translator", FakeAsyncTranslator)
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
-        ws.send_text("   ")
-        data = ws.receive_json()
-
-    assert data == {"original": "", "en": "", "ru": ""}
-
-
-def test_ws_ping_pong(client, monkeypatch):
-    """Server responds to keepalive ping with pong."""
-
-    class FakeAsyncTranslator:
-        async def translate(self, *_args, **_kwargs):
-            raise AssertionError("translate should not be called for ping")
-
-    monkeypatch.setattr(main, "Translator", FakeAsyncTranslator)
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws:
-        ws.send_json({"type": "ping"})
-        data = ws.receive_json()
-
-    assert data == {"type": "pong"}
-
-
-def test_ws_elevenlabs_missing_api_key_returns_error(client, monkeypatch):
-    monkeypatch.setattr(main, "ELEVENLABS_API_KEY", "")
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws/elevenlabs", headers={"origin": "http://testserver"}) as ws:
-        payload = ws.receive_json()
-
-    assert payload == {"error": "ELEVENLABS_API_KEY not configured"}
-
-
-def test_ws_deepgram_missing_api_key_returns_error(client, monkeypatch):
-    monkeypatch.setattr(main, "DEEPGRAM_API_KEY", "")
-
-    client.post("/login", data={"password": "test-password", "next": "/deepgram"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws/deepgram", headers={"origin": "http://testserver"}) as ws:
-        payload = ws.receive_json()
-
-    assert payload == {"error": "DEEPGRAM_API_KEY not configured"}
-
-
-def test_ws_deepgram_init_failure_sends_error(client, monkeypatch):
-    monkeypatch.setattr(main, "DEEPGRAM_API_KEY", "test-key")
-
-    class BoomDeepgramClient:
-        def __init__(self, api_key):
-            raise RuntimeError("boom")
-
-    monkeypatch.setattr(main, "DeepgramClient", BoomDeepgramClient)
-
-    client.post("/login", data={"password": "test-password", "next": "/deepgram"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws/deepgram", headers={"origin": "http://testserver"}) as ws:
-        # The endpoint blocks on the first client message (config or audio) before
-        # it constructs DeepgramClient, so send a config to trigger the failing init.
-        # Without this the server never reaches the boom and both sides deadlock.
-        ws.send_json({"type": "config", "deepgram": {"language": "cs"}})
-        payload = ws.receive_json()
-
-    assert payload == {"error": "boom"}
-
-
-def test_ws_deepgram_missing_sdk_returns_error(client, monkeypatch):
-    monkeypatch.setattr(main, "DEEPGRAM_API_KEY", "test-key")
-    monkeypatch.setattr(main, "DeepgramClient", None)
-
-    client.post("/login", data={"password": "test-password", "next": "/deepgram"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws/deepgram", headers={"origin": "http://testserver"}) as ws:
-        payload = ws.receive_json()
-
-    assert payload == {"error": "deepgram-sdk not installed"}
-
-
-def test_ws_deepgram_happy_path_emits_interim_and_final(client, monkeypatch):
-    monkeypatch.setattr(main, "DEEPGRAM_API_KEY", "test-key")
-
-    class FakeAlt:
-        def __init__(self, transcript: str):
-            self.transcript = transcript
-
-    class FakeChannel:
-        def __init__(self, transcript: str):
-            self.alternatives = [FakeAlt(transcript)]
-
-    class FakeListenV1Results:
-        def __init__(self, transcript: str, is_final: bool):
-            self.channel = FakeChannel(transcript)
-            self.is_final = is_final
-
-    class FakeAsyncTranslator:
-        def __init__(self):
-            self.calls = []
-
-        async def translate(self, text, src, dest):
-            self.calls.append((text, src, dest))
-            return _FakeTranslation(f"{dest}:{text}")
-
-    translator = FakeAsyncTranslator()
-    monkeypatch.setattr(main, "Translator", lambda: translator)
-
-    class FakeDgSocket:
-        def __init__(self):
-            self._handlers = {}
-            self.sent_media = []
-            self.finalized = False
-            self.closed = False
-
-        def on(self, event_type, callback):
-            self._handlers[event_type] = callback
-
-        def start_listening(self):
-            msg_cb = self._handlers.get(main.EventType.MESSAGE)
-            if msg_cb:
-                msg_cb(FakeListenV1Results("prubezne", False))
-                msg_cb(FakeListenV1Results("finalni", True))
-
-        def send_media(self, data):
-            self.sent_media.append(data)
-
-        def send_finalize(self, _message=None):
-            self.finalized = True
-
-        def send_close_stream(self, _message=None):
-            self.closed = True
-
-    class _FakeSocketIterator:
-        def __init__(self, socket):
-            self._socket = socket
-            self._sent = False
-            self.closed = False
-
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            if self._sent:
-                raise StopIteration
-            self._sent = True
-            return self._socket
-
-        def close(self):
-            self.closed = True
-
-    fake_socket = FakeDgSocket()
-    fake_iter = _FakeSocketIterator(fake_socket)
-
-    class FakeDeepgramClient:
-        def __init__(self, api_key):
-            self.api_key = api_key
-
-            class _V1:
-                def connect(self, **_kwargs):
-                    return fake_iter
-
-            class _Listen:
-                v1 = _V1()
-
-            self.listen = _Listen()
-
-    monkeypatch.setattr(main, "DeepgramClient", FakeDeepgramClient)
-
-    client.post("/login", data={"password": "test-password", "next": "/deepgram"}, follow_redirects=False)
-
-    with client.websocket_connect("/ws/deepgram", headers={"origin": "http://testserver"}) as ws:
-        ws.send_bytes(b"\x00\x01")
-        interim = ws.receive_json()
-        final = ws.receive_json()
-
-    assert interim["type"] == "interim"
-    assert interim["original"] == "prubezne"
-    assert interim["dests"] == ["en", "ru"]
-    assert interim["translations"] == {"en": "", "ru": ""}
-    assert interim["en"] == ""
-    assert interim["ru"] == ""
-    assert isinstance(interim.get("timing", {}), dict)
-
-    assert final["type"] == "final"
-    assert final["original"] == "finalni"
-    assert final["dests"] == ["en", "ru"]
-    assert final["translations"] == {"en": "en:finalni", "ru": "ru:finalni"}
-    assert final["en"] == "en:finalni"
-    assert final["ru"] == "ru:finalni"
-    assert isinstance(final.get("timing", {}), dict)
-    assert translator.calls == [("finalni", "cs", "en"), ("finalni", "cs", "ru")]
-    assert fake_socket.sent_media == [b"\x00\x01"]
-
-
-# --- /api/elevenlabs/token tests ---
-
-
-def test_elevenlabs_token_requires_auth(client):
-    resp = client.post("/api/elevenlabs/token", json={})
-    assert resp.status_code == 401
-
-
-def test_elevenlabs_token_missing_api_key(client, monkeypatch):
-    monkeypatch.setattr(main, "ELEVENLABS_API_KEY", "")
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    resp = client.post("/api/elevenlabs/token", json={})
-    assert resp.status_code == 400
-    assert "No ElevenLabs API key" in resp.json()["detail"]
-
-
-def test_elevenlabs_token_uses_env_key(client, monkeypatch):
-    monkeypatch.setattr(main, "ELEVENLABS_API_KEY", "xi-env-key")
-
-    import httpx
-
-    class FakeResponse:
-        status_code = 200
-
-        def json(self):
-            return {"token": "tok_abc123"}
-
-        def raise_for_status(self):
+    monkeypatch.setattr(main, "APP_PASSWORD", "valid-password")
+    if authenticated:
+        client.cookies.set(main.AUTH_COOKIE_NAME, main.create_auth_token())
+    with pytest.raises(WebSocketDisconnect) as caught:
+        with client.websocket_connect(
+            "/ws/transcript", headers={"origin": origin} if origin else {}
+        ):
             pass
-
-    class FakeAsyncClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def post(self, url, **kwargs):
-            assert kwargs.get("headers", {}).get("xi-api-key") == "xi-env-key"
-            return FakeResponse()
-
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: FakeAsyncClient())
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    resp = client.post("/api/elevenlabs/token", json={})
-    assert resp.status_code == 200
-    assert resp.json() == {"token": "tok_abc123"}
+    assert caught.value.code == 1008
+    assert fake.connect_calls == fake.translation_calls == []
 
 
-def test_elevenlabs_token_uses_client_key(client, monkeypatch):
-    monkeypatch.setattr(main, "ELEVENLABS_API_KEY", "xi-env-key")
-
-    import httpx
-
-    class FakeResponse:
-        status_code = 200
-
-        def json(self):
-            return {"token": "tok_client"}
-
-        def raise_for_status(self):
-            pass
-
-    class FakeAsyncClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def post(self, url, **kwargs):
-            # Should use the client-provided key, not env key.
-            assert kwargs.get("headers", {}).get("xi-api-key") == "xi-my-key"
-            return FakeResponse()
-
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: FakeAsyncClient())
-
-    client.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    resp = client.post("/api/elevenlabs/token", json={"api_key": "xi-my-key"})
-    assert resp.status_code == 200
-    assert resp.json() == {"token": "tok_client"}
+def test_web_speech_uses_shared_paid_session_limit(google_client, monkeypatch):
+    client, fake = google_client
+    monkeypatch.setattr(main, "_audio_session_slots", threading.BoundedSemaphore(0))
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws)["code"] == "server_busy"
+    assert fake.connect_calls == fake.translation_calls == []
 
 
-# --- AUTH_ENABLED tests ---
+def test_web_speech_disconnect_cancels_paid_final_during_stop_drain(google_client):
+    client, fake = google_client
+    fake.translation_release = threading.Event()
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "final", "text": "ahoj"})
+        assert fake.translation_started.wait(2)
+        ws.send_json({"type": "stop"})
+        ws.close()
+    assert fake.translation_cancelled.wait(2)
+    assert fake.closed_event.wait(2)
+    assert fake.connect_calls == []
 
 
-def test_auth_disabled_skips_login(monkeypatch):
+def test_withdrawn_browser_interim_cancels_paid_preview_but_keeps_finals(google_client):
+    client, fake = google_client
+    fake.translation_release = threading.Event()
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "interim", "text": "rozpracované"})
+        assert fake.translation_started.wait(2)
+        ws.send_json({"type": "interim", "text": ""})
+        assert _receive_app_message(ws) == {"type": "interim_reset"}
+        assert fake.translation_cancelled.wait(2)
+        fake.translation_release.set()
+        ws.send_json({"type": "final", "text": "hotovo"})
+        ws.send_json({"type": "stop"})
+        assert _receive_app_message(ws) == {
+            "type": "final",
+            "en": "EN:hotovo",
+            "ru": "RU:hotovo",
+        }
+        assert _receive_app_message(ws) == {"type": "ended"}
+
+
+def test_web_speech_message_rate_is_bounded(google_client):
+    client, _ = google_client
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        for _ in range(100):
+            ws.send_json({"type": "interim", "text": ""})
+        while (result := _receive_app_message(ws))["type"] != "error":
+            assert result == {"type": "interim_reset"}
+        assert result["code"] == "transcript_rate_exceeded"
+
+
+def test_web_speech_protocol_error_reports_then_drains_accepted_final(google_client):
+    client, fake = google_client
+    fake.translation_release = threading.Event()
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        ws.send_json({"type": "final", "text": "uložit"})
+        assert fake.translation_started.wait(2)
+        ws.send_json({"type": "config"})
+        assert _receive_app_message(ws)["code"] == "invalid_message"
+        fake.translation_release.set()
+        assert _receive_app_message(ws) == {
+            "type": "final",
+            "en": "EN:uložit",
+            "ru": "RU:uložit",
+        }
+        with pytest.raises(WebSocketDisconnect) as caught:
+            _receive_app_message(ws)
+        assert caught.value.code == 1008
+
+
+def test_web_speech_server_limit_finishes_without_opening_google_stt(
+    google_client, monkeypatch
+):
+    client, fake = google_client
+    monkeypatch.setattr(main, "_SESSION_MAX_SECONDS", 0.01)
+    with client.websocket_connect(
+        "/ws/transcript", headers={"origin": "http://testserver"}
+    ) as ws:
+        assert _receive_app_message(ws) == {"type": "ready"}
+        assert _receive_app_message(ws)["code"] == "session_limit"
+        assert _receive_app_message(ws) == {"type": "ended"}
+    assert fake.connect_calls == []
+
+
+def test_readiness_requires_google_key(monkeypatch):
     monkeypatch.setattr(main, "AUTH_ENABLED", False)
-    monkeypatch.setattr(main, "APP_PASSWORD", "")
-    monkeypatch.setattr(main, "ENABLED_ENGINES", {"webspeech"})
-
-    c = TestClient(main.app)
-    resp = c.get("/")
-    assert resp.status_code == 200
-    assert "<title>Live Translator</title>" in resp.text
-
-
-def test_auth_disabled_ws_no_cookie_needed(monkeypatch):
-    monkeypatch.setattr(main, "AUTH_ENABLED", False)
-    monkeypatch.setattr(main, "APP_PASSWORD", "")
-
-    c = TestClient(main.app)
-    with c.websocket_connect("/ws") as ws:
-        ws.send_json({"type": "ping"})
-        data = ws.receive_json()
-        assert data == {"type": "pong"}
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "")
+    with TestClient(main.app) as client:
+        response = client.get("/health/ready")
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "not_ready",
+        "checks": ["gemini_api_key_missing"],
+    }
 
 
-# --- ENABLED_ENGINES tests ---
+def test_readiness_accepts_fixed_google_pipeline(open_client):
+    response = open_client.get("/health/ready")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
 
 
-def test_enabled_engines_passed_to_template(monkeypatch):
-    monkeypatch.setattr(main, "APP_PASSWORD", "test-password")
-    monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
-    monkeypatch.setattr(main, "ENABLED_ENGINES", {"webspeech", "deepgram"})
+def test_auth_boolean_typo_fails_closed_and_is_not_ready(monkeypatch):
+    monkeypatch.setenv("AUTH_ENABLED", "treu")
+    assert main._env_bool("AUTH_ENABLED", True) == (True, False)
 
-    c = TestClient(main.app)
-    c.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    resp = c.get("/")
-    assert resp.status_code == 200
-    # webspeech and deepgram should NOT have disabled attribute
-    assert 'value="webspeech" ' in resp.text  # not disabled
-    assert 'value="deepgram" ' in resp.text    # not disabled
-    # elevenlabs should be disabled
-    assert 'value="elevenlabs" disabled' in resp.text
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "_AUTH_ENABLED_VALID", False)
+    monkeypatch.setattr(main, "APP_PASSWORD", "real-password")
+    monkeypatch.setattr(main, "AUTH_SECRET", "real-secret")
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "real-key")
+    assert "auth_enabled_invalid" in main.configuration_errors()
 
 
-def test_enabled_engines_includes_whisper_in_template(monkeypatch):
-    monkeypatch.setattr(main, "APP_PASSWORD", "test-password")
-    monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
-    monkeypatch.setattr(main, "ENABLED_ENGINES", {"whisper"})
-
-    c = TestClient(main.app)
-    c.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    resp = c.get("/")
-    assert resp.status_code == 200
-    assert 'value="whisper" ' in resp.text
-    # Engine module is loaded on demand via dynamic import(); ensure there is no
-    # eager <script src="..."> tag pulling it during initial page load.
-    assert '<script src="/static/whisper/whisper-engine.mjs"' not in resp.text
-
-
-def test_static_whisper_worklet_served(client):
-    resp = client.get("/static/whisper/pcm-worklet.js")
-    assert resp.status_code == 200
-    assert "Int16PCMProcessor" in resp.text
-    # /static/whisper/* must always revalidate so browsers can't pin a stale
-    # (possibly ABI-incompatible) engine copy across deploys.
-    assert resp.headers.get("cache-control") == "no-cache"
+def test_invalid_cookie_secure_value_fails_secure_and_readiness(monkeypatch):
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "real-password")
+    monkeypatch.setattr(main, "AUTH_SECRET", "real-secret")
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "real-key")
+    monkeypatch.setattr(main, "AUTH_COOKIE_SECURE_RAW", "flase")
+    assert "auth_cookie_secure_invalid" in main.configuration_errors()
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "query_string": b"",
+            "headers": [],
+            "scheme": "http",
+            "server": ("testserver", 80),
+        }
+    )
+    assert main._cookie_secure_for_request(request) is True
 
 
-def test_static_whisper_engine_served(client):
-    resp = client.get("/static/whisper/whisper-engine.mjs")
-    assert resp.status_code == 200
-    assert "WhisperLocalEngine" in resp.text
-    assert resp.headers.get("cache-control") == "no-cache"
+def test_root_redirects_to_login_when_auth_is_enabled(monkeypatch):
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "correct horse")
+    monkeypatch.setattr(main, "AUTH_SECRET", "separate-secret")
+    with TestClient(main.app) as client:
+        response = client.get("/", follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"].startswith("/login")
 
 
-def test_csp_allows_whisper_runtime_sources(client):
-    # The local Whisper engine needs WASM execution plus Transformers.js/ONNX from
-    # jsdelivr and the model weights from Hugging Face. The CSP must permit these.
-    resp = client.get("/health")
-    csp = resp.headers.get("Content-Security-Policy", "")
-    assert "'wasm-unsafe-eval'" in csp
-    assert "https://cdn.jsdelivr.net" in csp
-    assert "https://huggingface.co" in csp
-
-
-def test_cross_origin_isolation_headers(client):
-    # COOP+COEP make the page cross-origin isolated, which enables SharedArrayBuffer
-    # and lets ONNX Runtime Web run the Whisper WASM/CPU path multi-threaded.
-    resp = client.get("/health")
-    assert resp.headers.get("Cross-Origin-Opener-Policy") == "same-origin"
-    assert resp.headers.get("Cross-Origin-Embedder-Policy") == "credentialless"
-
-
-def test_enabled_engines_includes_nemotron_in_template(monkeypatch):
-    monkeypatch.setattr(main, "APP_PASSWORD", "test-password")
-    monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
-    monkeypatch.setattr(main, "ENABLED_ENGINES", {"nemotron"})
-
-    c = TestClient(main.app)
-    c.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    resp = c.get("/")
-    assert resp.status_code == 200
-    assert 'value="nemotron" ' in resp.text
-
-
-def test_static_nemotron_engine_served(client):
-    resp = client.get("/static/nemotron/nemotron-engine.mjs")
-    assert resp.status_code == 200
-    assert "NemotronLocalEngine" in resp.text
-    # Engine code revalidates like Whisper's so a stale copy can't be pinned.
-    assert resp.headers.get("cache-control") == "no-cache"
-
-
-def test_nemotron_model_assets_cached_immutably(client):
-    # The ~1.2 GB fp16 weights are content-stable and must be cached hard. The
-    # header is path-based, so it applies even before the model files are built.
-    resp = client.get("/static/nemotron/models/config.json")
-    assert resp.headers.get("cache-control") == "public, max-age=31536000, immutable"
-
-
-def test_csp_allows_nemotron_onnxruntime(client):
-    # The local Nemotron engine loads onnxruntime-web 1.20.1 (encoder on WebGPU,
-    # decoder on WASM); the CSP must permit that pinned build.
-    resp = client.get("/health")
-    csp = resp.headers.get("Content-Security-Policy", "")
-    assert "onnxruntime-web@1.20.1" in csp
-
-
-def test_enabled_engines_default_webspeech_only(monkeypatch):
-    monkeypatch.setattr(main, "APP_PASSWORD", "test-password")
-    monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
-    monkeypatch.setattr(main, "ENABLED_ENGINES", {"webspeech"})
-
-    c = TestClient(main.app)
-    c.post("/login", data={"password": "test-password", "next": "/"}, follow_redirects=False)
-
-    resp = c.get("/")
-    assert resp.status_code == 200
-    assert 'value="deepgram" disabled' in resp.text
-    assert 'value="elevenlabs" disabled' in resp.text
-
-
-# --- /health endpoint ---
-
-
-def test_health_endpoint_no_auth_needed(client):
-    resp = client.get("/health")
-    assert resp.status_code == 200
-    assert resp.json() == {"status": "ok"}
-
-
-# --- Rate limiting on /login ---
-
-
-def test_login_rate_limiting(client, monkeypatch):
-    # Reset rate limiter state.
-    monkeypatch.setattr(main, "_LOGIN_ATTEMPTS", {})
-    monkeypatch.setattr(main, "_LOGIN_MAX_ATTEMPTS", 3)
-
-    for _ in range(3):
-        resp = client.post(
+def test_login_sets_http_only_cookie_and_unlocks_app(monkeypatch):
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "tajné heslo")
+    monkeypatch.setattr(main, "AUTH_SECRET", "signing-secret")
+    monkeypatch.setattr(main, "AUTH_COOKIE_SECURE_RAW", "false")
+    with TestClient(main.app) as client:
+        response = client.post(
             "/login",
-            data={"password": "wrong", "next": "/"},
+            data={"password": "tajné heslo", "next": "/"},
+            headers={"origin": "http://testserver"},
             follow_redirects=False,
         )
-        assert resp.status_code == 200  # renders login form
+        page = client.get("/")
+    assert response.status_code == 303
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert "SameSite=lax" in response.headers["set-cookie"]
+    assert page.status_code == 200
 
-    resp = client.post(
-        "/login",
-        data={"password": "wrong", "next": "/"},
-        follow_redirects=False,
+
+def test_login_form_preserves_same_origin_for_native_post(monkeypatch):
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "heslo")
+    monkeypatch.setattr(main, "AUTH_SECRET", "secret")
+    with TestClient(main.app) as client:
+        page = client.get("/login")
+        wrong = client.post(
+            "/login",
+            data={"password": "wrong"},
+            headers={"origin": "http://testserver"},
+        )
+    assert page.status_code == 200
+    assert wrong.status_code == 401
+    for response in (page, wrong):
+        # no-referrer makes native form POSTs send Origin: null in browsers.
+        assert response.headers["referrer-policy"] == "same-origin"
+        assert '<form method="post" action="/login">' in response.text
+        assert "form-action 'self'" in response.headers["content-security-policy"]
+
+
+@pytest.mark.parametrize("origin", ["https://attacker.example", "null"])
+def test_login_rejects_cross_origin_and_bad_password(monkeypatch, origin):
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "heslo")
+    monkeypatch.setattr(main, "AUTH_SECRET", "secret")
+    with TestClient(main.app) as client:
+        cross_origin = client.post(
+            "/login",
+            data={"password": "heslo"},
+            headers={"origin": origin},
+        )
+        wrong = client.post(
+            "/login",
+            data={"password": "špatně"},
+            headers={"origin": "http://testserver"},
+        )
+    assert cross_origin.status_code == 403
+    assert cross_origin.json() == {"detail": "Cross-origin login not allowed"}
+    assert "set-cookie" not in cross_origin.headers
+    assert wrong.status_code == 401
+    assert "Nesprávné heslo" in wrong.text
+
+
+@pytest.mark.parametrize(
+    ("candidate", "expected"),
+    [
+        (None, "/"),
+        ("https://evil.example", "/"),
+        ("//evil.example", "/"),
+        ("/\\evil", "/"),
+        ("/safe?x=1", "/safe?x=1"),
+    ],
+)
+def test_sanitize_next_path(candidate, expected):
+    assert main.sanitize_next_path(candidate) == expected
+
+
+def test_signed_token_rejects_tampering_and_non_ascii_signature(monkeypatch):
+    monkeypatch.setattr(main, "AUTH_SECRET", "secret")
+    token = main.create_auth_token()
+    assert main.verify_auth_token(token)
+    payload, signature = token.split(".")
+    assert not main.verify_auth_token(f"{payload}.{signature[:-1]}x")
+    assert not main.verify_auth_token(f"{payload}.ž")
+    assert not main.verify_auth_token(f"ž.{signature}")
+
+
+def test_origin_defaults_to_exact_request_host(monkeypatch):
+    monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)
+    assert main.is_origin_allowed("https://translator.example", "translator.example")
+    assert not main.is_origin_allowed("https://attacker.example", "translator.example")
+    assert not main.is_origin_allowed("ftp://translator.example", "translator.example")
+    assert not main.is_origin_allowed(None, "translator.example")
+
+
+def test_security_headers_only_allow_same_origin_microphone(open_client):
+    response = open_client.get("/")
+    assert response.headers["permissions-policy"] == "microphone=(self)"
+    csp = response.headers["content-security-policy"]
+    assert "connect-src 'self'" in csp
+    assert "object-src 'none'" in csp
+    assert "cdn" not in csp.lower()
+
+
+def test_single_purpose_page_has_no_settings_or_legacy_engines(open_client):
+    html = open_client.get("/").text.lower()
+    assert "<select" not in html
+    assert html.count('type="range"') == 1
+    assert 'id="font-size"' in html
+    assert "webspeech" not in html
+    assert "deepgram" not in html
+    assert "elevenlabs" not in html
+    assert "nemotron" not in html
+    assert "parakeet" not in html
+    assert "chunk" not in html
+    assert "/static/audio-session.js" in html
+    assert 'lang="en"' in html
+    assert 'lang="ru"' in html
+
+
+def test_legacy_http_routes_are_gone(open_client):
+    for path in (
+        "/deepgram",
+        "/api/translate/languages",
+        "/api/azure/token",
+        "/api/elevenlabs/token",
+    ):
+        assert open_client.get(path).status_code == 404
+
+
+def test_ws_forwards_pcm_and_emits_atomic_interim_and_final(google_client):
+    client, fake = google_client
+    pcm = b"\x01\x00" * 1600
+
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        websocket.send_bytes(pcm)
+        interim = _receive_app_message(websocket)
+        websocket.send_text(json.dumps({"type": "stop"}))
+        final = _receive_app_message(websocket)
+        ended = _receive_app_message(websocket)
+
+    assert interim == {"type": "interim", "en": "EN:ahoj", "ru": "RU:ahoj"}
+    assert final == {"type": "final", "en": "EN:ahoj", "ru": "RU:ahoj"}
+    assert ended == {"type": "ended"}
+    assert len(fake.connect_calls) == 1
+    connect = fake.connect_calls[0]
+    assert connect["model"] == "gemini-3.5-transcribe-live"
+    assert connect["config"].input_audio_transcription.language_codes == ["cs-CZ"]
+    assert connect["config"].input_audio_transcription.mode.value == "SMART"
+    assert fake.session.sent[1]["audio"].data == pcm
+    assert fake.session.sent[1]["audio"].mime_type == "audio/pcm;rate=16000"
+    assert set(fake.session.sent[0]) == {"activity_start"}
+    assert set(fake.session.sent[-1]) == {"activity_end"}
+    assert [call["model"] for call in fake.translation_calls] == [
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+    ]
+    assert all(
+        set(call["config"].response_json_schema["required"]) == {"en", "ru"}
+        for call in fake.translation_calls
     )
-    assert resp.status_code == 429
+    assert fake.session.closed
+    assert fake.client_closed
+
+
+@pytest.mark.parametrize("endpoint_hangs", [False, True])
+def test_manual_boundaries_preserve_pcm_order_and_bound_marker_send(
+    monkeypatch, endpoint_hangs
+):
+    monkeypatch.setattr(google_audio, "SEGMENT_MAX_SECONDS", 0.2)
+    monkeypatch.setattr(main, "_GOOGLE_SEND_TIMEOUT_SECONDS", 0.01)
+    frames = [b"\x40\x1f" * 1600 for _ in range(4)]
+
+    async def scenario():
+        sent = []
+        messages = iter(
+            [
+                *[{"type": "websocket.receive", "bytes": frame} for frame in frames],
+                {"type": "websocket.receive", "text": '{"type":"stop"}'},
+                {"type": "websocket.receive", "bytes": frames[0]},
+                {"type": "websocket.disconnect"},
+            ]
+        )
+
+        class Browser:
+            async def receive(self):
+                return next(messages)
+
+        class Google:
+            def __init__(self):
+                self.messages = asyncio.Queue()
+
+            async def send_realtime_input(self, **kwargs):
+                sent.append(kwargs)
+                if "activity_end" in kwargs:
+                    if endpoint_hangs:
+                        await asyncio.Future()
+                    await self.messages.put(_event(turn_complete=True))
+
+            async def receive(self):
+                yield await self.messages.get()
+
+        google = main.GoogleAudioSession(Google())
+
+        async def read():
+            while True:
+                async for _ in google.receive():
+                    pass
+
+        reader = asyncio.create_task(read())
+
+        stop = asyncio.Event()
+        lock = asyncio.Lock()
+        if endpoint_hangs:
+            with pytest.raises(asyncio.TimeoutError):
+                await main._receive_browser_audio(Browser(), google, stop, lock)
+            assert len(sent) == 4
+        else:
+            await main._receive_browser_audio(Browser(), google, stop, lock)
+            assert stop.is_set()
+            assert [item["audio"].data for item in sent if "audio" in item] == frames
+            assert [
+                index for index, item in enumerate(sent) if "activity_end" in item
+            ] == [3, 7]
+            assert not any("audio_stream_end" in item for item in sent)
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
+        assert not lock.locked()
+
+    asyncio.run(scenario())
+
+
+def test_missing_generation_ack_stops_visibly_and_keeps_accepted_final(
+    google_client, monkeypatch
+):
+    client, fake = google_client
+    monkeypatch.setattr(google_audio, "SEGMENT_MAX_SECONDS", 0.1)
+    monkeypatch.setattr(google_audio, "TURN_FINALIZATION_TIMEOUT_SECONDS", 0.05)
+
+    class NoGenerationAck(FakeGoogleSession):
+        async def send_realtime_input(self, **kwargs):
+            self.sent.append(kwargs)
+            if "activity_end" in kwargs:
+                # Final text does not satisfy the generation acknowledgement.
+                await self.turns.put([_event(final="přijatá věta")])
+
+    fake.session = NoGenerationAck()
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        websocket.send_bytes(b"\x40\x1f" * 1600)
+        received = []
+        with pytest.raises(WebSocketDisconnect) as closed:
+            while True:
+                received.append(_receive_app_message(websocket))
+    assert closed.value.code == 1011
+    assert {
+        "type": "final",
+        "en": "EN:přijatá věta",
+        "ru": "RU:přijatá věta",
+    } in received
+    assert any(item.get("code") == "google_timeout" for item in received)
+    assert not any(item["type"] == "ended" for item in received)
+    assert [next(iter(item)) for item in fake.session.sent] == [
+        "activity_start",
+        "audio",
+        "activity_end",
+    ]
+    assert fake.closed_event.wait(1)
+
+
+def test_ws_sends_safe_progress_and_timings_without_changing_pair_contract(
+    google_client,
+):
+    client, _ = google_client
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert websocket.receive_json() == {"type": "ready"}
+        websocket.send_bytes(b"\x01\x00" * 1600)
+        progress = websocket.receive_json()
+        pair = websocket.receive_json()
+        timing = websocket.receive_json()
+        assert progress["type"] == "telemetry"
+        assert progress["stage"] == "translating"
+        assert progress["kind"] == "interim"
+        assert progress["hypotheses"] == 1
+        assert progress["first_stt_ms"] >= 0
+        assert pair == {"type": "interim", "en": "EN:ahoj", "ru": "RU:ahoj"}
+        assert timing["stage"] == "translated"
+        assert timing["translation_ms"] >= 0
+        assert timing["queue_ms"] >= 0
+        assert "ahoj" not in json.dumps([progress, timing])
+        # Finish explicitly: implicit TestClient teardown can race the live
+        # actor's cancellation and raise concurrent.futures.CancelledError.
+        websocket.send_json({"type": "stop"})
+        assert _receive_app_message(websocket)["type"] == "final"
+        assert _receive_app_message(websocket) == {"type": "ended"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(websocket)
+        assert closed.value.code == 1000
+
+
+@pytest.mark.parametrize(
+    ("payload", "error_code", "close_code"),
+    [
+        (
+            {"text": json.dumps({"type": "config", "language": "de"})},
+            "invalid_message",
+            1003,
+        ),
+        ({"bytes": b"x"}, "invalid_audio", 1003),
+        (
+            {"bytes": b"\0" * (google_audio.MAX_AUDIO_CHUNK_BYTES + 2)},
+            "audio_too_large",
+            1009,
+        ),
+    ],
+)
+def test_ws_rejects_configuration_and_invalid_audio(
+    google_client, payload, error_code, close_code
+):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        if "text" in payload:
+            websocket.send_text(payload["text"])
+        else:
+            websocket.send_bytes(payload["bytes"])
+        assert _receive_app_message(websocket) == {
+            "type": "error",
+            "code": error_code,
+            "recoverable": False,
+        }
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(websocket)
+    assert closed.value.code == close_code
+    assert not fake.translation_calls
+
+
+def test_ws_checks_origin_before_accepting(google_client):
+    client, fake = google_client
+    with pytest.raises(WebSocketDisconnect) as closed:
+        with client.websocket_connect(
+            "/ws/audio", headers={"origin": "https://attacker.example"}
+        ):
+            pass
+    assert closed.value.code == 1008
+    assert not fake.connect_calls
+
+
+def test_ws_checks_auth_before_accepting(monkeypatch):
+    fake = FakeGoogleClient()
+    monkeypatch.setattr(main, "AUTH_ENABLED", True)
+    monkeypatch.setattr(main, "APP_PASSWORD", "password")
+    monkeypatch.setattr(main, "AUTH_SECRET", "secret")
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "test-google-key")
+    monkeypatch.setattr(main, "_create_google_client", lambda: fake)
+    with TestClient(main.app) as client:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(
+                "/ws/audio", headers={"origin": "http://testserver"}
+            ):
+                pass
+    assert closed.value.code == 1008
+    assert not fake.connect_calls
+
+
+def test_ws_refuses_missing_google_key_before_accept(monkeypatch):
+    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "")
+    with TestClient(main.app) as client:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(
+                "/ws/audio", headers={"origin": "http://testserver"}
+            ):
+                pass
+    assert closed.value.code == 1011
+
+
+def test_google_live_setup_timeout_reports_error_and_releases_slot(monkeypatch):
+    fake = FakeGoogleClient(connect_hangs=True)
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "test-google-key")
+    monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
+    monkeypatch.setattr(main, "_create_google_client", lambda: fake)
+    monkeypatch.setattr(main, "_audio_session_slots", slots)
+    monkeypatch.setattr(main, "_GOOGLE_SETUP_TIMEOUT_SECONDS", 0.01)
+
+    with TestClient(main.app) as client:
+        with client.websocket_connect(
+            "/ws/audio", headers={"origin": "http://testserver"}
+        ) as websocket:
+            assert _receive_app_message(websocket) == {
+                "type": "error",
+                "code": "google_timeout",
+                "recoverable": True,
+            }
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _receive_app_message(websocket)
+
+    assert closed.value.code == 1011
+    assert fake.closed_event.wait(timeout=1.0)
+    assert slots.acquire(blocking=False)
+    slots.release()
+
+
+def test_google_live_context_exit_is_bounded(monkeypatch):
+    fake = FakeGoogleClient(exit_hangs=True)
+    monkeypatch.setattr(main, "_GOOGLE_CLOSE_TIMEOUT_SECONDS", 0.01)
+
+    async def scenario():
+        with pytest.raises(asyncio.TimeoutError):
+            async with main._connect_google_live(fake.aio):
+                pass
+
+    asyncio.run(scenario())
+
+
+def test_terminal_error_precedes_drain_without_dropping_accepted_final(monkeypatch):
+    class FailingAfterFinalSession(FakeGoogleSession):
+        def __init__(self):
+            super().__init__()
+            self.receive_calls = 0
+
+        def receive(self):
+            async def turn():
+                self.receive_calls += 1
+                if self.receive_calls == 1:
+                    yield _event(final="přijatý finální text", turn_complete=True)
+                    return
+                raise RuntimeError("upstream failed after accepted final")
+
+            return turn()
+
+    fake = FakeGoogleClient()
+    fake.session = FailingAfterFinalSession()
+    fake.translation_release = threading.Event()
+    monkeypatch.setattr(main, "AUTH_ENABLED", False)
+    monkeypatch.setattr(main, "GEMINI_API_KEY", "test-google-key")
+    monkeypatch.setattr(main, "AUTH_SECRET", "test-secret")
+    monkeypatch.setattr(main, "_create_google_client", lambda: fake)
+
+    with TestClient(main.app) as client:
+        with client.websocket_connect(
+            "/ws/audio", headers={"origin": "http://testserver"}
+        ) as websocket:
+            assert _receive_app_message(websocket) == {"type": "ready"}
+            assert _receive_app_message(websocket) == {
+                "type": "error",
+                "code": "session_failed",
+                "recoverable": True,
+            }
+            assert fake.translation_started.wait(timeout=1.0)
+            fake.translation_release.set()
+            assert _receive_app_message(websocket) == {
+                "type": "final",
+                "en": "EN:přijatý finální text",
+                "ru": "RU:přijatý finální text",
+            }
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _receive_app_message(websocket)
+
+    assert closed.value.code == 1011
+    assert fake.client_closed
+
+
+def test_audio_rate_limiter_bounds_paid_bytes_to_realtime_burst(monkeypatch):
+    monkeypatch.setattr(main.time, "monotonic", lambda: 100.0)
+    limiter = main._AudioRateLimiter()
+    assert google_audio.MAX_AUDIO_CHUNK_BYTES == 3200
+    assert all(limiter.consume(3200) for _ in range(20))
+    assert not limiter.consume(2)
+
+
+def test_ws_rejects_new_session_when_fixed_global_cap_is_full(
+    google_client, monkeypatch
+):
+    client, fake = google_client
+
+    class FullSlots:
+        def acquire(self, *, blocking):
+            assert blocking is False
+            return False
+
+    monkeypatch.setattr(main, "_audio_session_slots", FullSlots())
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {
+            "type": "error",
+            "code": "server_busy",
+            "recoverable": True,
+        }
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(websocket)
+    assert closed.value.code == 1013
+    assert not fake.connect_calls
+
+
+def test_receive_loop_reopens_sdk_iterator_for_multiple_turns():
+    class Session:
+        def __init__(self):
+            self.index = 0
+
+        def receive(self):
+            async def turn():
+                self.index += 1
+                if self.index == 1:
+                    yield _event(final="první", turn_complete=True)
+                elif self.index == 2:
+                    yield _event(final="druhá", turn_complete=True)
+                else:
+                    raise RuntimeError("test complete")
+
+            return turn()
+
+    class Coordinator:
+        def __init__(self):
+            self.values = []
+
+        def submit(self, kind, text):
+            self.values.append((kind, text))
+
+    async def scenario():
+        coordinator = Coordinator()
+        with pytest.raises(RuntimeError, match="test complete"):
+            await main._receive_google_transcripts(
+                Session(), coordinator, asyncio.Event()
+            )
+        return coordinator.values
+
+    assert asyncio.run(scenario()) == [("final", "první"), ("final", "druhá")]
+
+
+def test_browser_disconnect_closes_google_and_workers(google_client):
+    client, fake = google_client
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        websocket.close()
+        assert fake.closed_event.wait(timeout=1.0)
+    assert fake.session.closed
+    assert fake.client_closed
+
+
+def test_session_limit_stops_input_before_stream_end_and_drains_final(
+    google_client, monkeypatch
+):
+    client, fake = google_client
+    fake.session = StopSequenceSession([(0, "ahoj")])
+    monkeypatch.setattr(main, "_SESSION_MAX_SECONDS", 0.05)
+
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        websocket.send_bytes(b"\0\0")
+        assert _receive_app_message(websocket) == {
+            "type": "error",
+            "code": "session_limit",
+            "recoverable": True,
+        }
+        assert _receive_app_message(websocket) == {
+            "type": "final",
+            "en": "EN:ahoj",
+            "ru": "RU:ahoj",
+        }
+        assert _receive_app_message(websocket) == {"type": "ended"}
+
+    assert set(fake.session.sent[0]) == {"activity_start"}
+    assert fake.session.sent[1]["audio"].data == b"\0\0"
+    assert set(fake.session.sent[-1]) == {"activity_end"}
+
+
+class StopSequenceSession(FakeGoogleSession):
+    """Finals in distinct SDK turns, with controllable delays and stream EOF."""
+
+    def __init__(self, results, *, eof=True):
+        super().__init__()
+        self.results = iter(results)
+        self.eof = eof
+        self.end_sent = asyncio.Event()
+
+    async def send_realtime_input(self, **kwargs):
+        self.sent.append(kwargs)
+        if kwargs.get("activity_end") is not None:
+            self.end_sent.set()
+
+    def receive(self):
+        async def turn():
+            await self.end_sent.wait()
+            item = next(self.results, None)
+            if item is None:
+                if self.eof:
+                    raise main.errors.APIError(1000, "Normal closure")
+                await asyncio.Event().wait()
+            delay, text = item
+            await asyncio.sleep(delay)
+            yield _event(final=text, turn_complete=True)
+
+        return turn()
+
+
+@pytest.mark.parametrize("trigger", ["stop", "session_limit"])
+def test_empty_session_finishes_without_stream_end_or_false_warning(
+    google_client, monkeypatch, trigger
+):
+    client, fake = google_client
+    fake.session = StopSequenceSession([], eof=False)
+    # Waiting for the upstream in this test would exceed the whole shutdown
+    # budget. No audio means there is genuinely no tail to confirm.
+    monkeypatch.setattr(main, "_FINAL_TRANSCRIPT_GRACE_SECONDS", 60)
+    monkeypatch.setattr(main, "_SHUTDOWN_TIMEOUT_SECONDS", 0.2)
+    if trigger == "session_limit":
+        monkeypatch.setattr(main, "_SESSION_MAX_SECONDS", 0.01)
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        if trigger == "stop":
+            websocket.send_json({"type": "stop"})
+            websocket.send_json({"type": "stop"})
+        else:
+            assert _receive_app_message(websocket)["code"] == "session_limit"
+        assert _receive_app_message(websocket) == {"type": "ended"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(websocket)
+    assert closed.value.code == 1000
+    assert fake.closed_event.wait(1)
+    assert fake.session.sent == []
+    assert fake.translation_calls == []
+    assert fake.session.closed
+
+
+@pytest.mark.parametrize("delay", [0.01, 2.75])
+def test_stop_receives_earlier_and_last_final_across_sdk_turns(google_client, delay):
+    client, fake = google_client
+    fake.session = StopSequenceSession(
+        [(0, "předchozí věta"), (delay, "poslední věta")]
+    )
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        websocket.send_bytes(b"\0\0")
+        websocket.send_json({"type": "stop"})
+        assert _receive_app_message(websocket) == {
+            "type": "final",
+            "en": "EN:předchozí věta",
+            "ru": "RU:předchozí věta",
+        }
+        assert _receive_app_message(websocket) == {
+            "type": "final",
+            "en": "EN:poslední věta",
+            "ru": "RU:poslední věta",
+        }
+        assert _receive_app_message(websocket) == {"type": "ended"}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            _receive_app_message(websocket)
+    assert closed.value.code == 1000
+    assert fake.closed_event.wait(1)
+
+
+@pytest.mark.parametrize("results", [[], [(0, "dřívější final")]])
+def test_stop_timeout_never_claims_complete_even_after_a_final(
+    google_client, monkeypatch, results
+):
+    client, fake = google_client
+    fake.session = StopSequenceSession(results, eof=False)
+    monkeypatch.setattr(main, "_FINAL_TRANSCRIPT_GRACE_SECONDS", 0.05)
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        # Even one silent sample counts: a rounded UI timer of 00:00 must not
+        # be mistaken for an empty input stream.
+        websocket.send_bytes(b"\0\0")
+        websocket.send_json({"type": "stop"})
+        received = []
+        with pytest.raises(WebSocketDisconnect) as closed:
+            while True:
+                received.append(_receive_app_message(websocket))
+    assert [r["type"] for r in received] == ["final"] * len(results) + ["error"]
+    assert received[-1]["code"] == "transcription_incomplete"
+    assert closed.value.code == 1011
+    assert fake.closed_event.wait(1)
+
+
+class ObservedSlots:
+    def __init__(self):
+        self.semaphore = threading.BoundedSemaphore(1)
+        self.released = threading.Event()
+
+    def acquire(self, *, blocking):
+        return self.semaphore.acquire(blocking=blocking)
+
+    def release(self):
+        self.semaphore.release()
+        self.released.set()
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_blocked_stream_end_releases_handler_and_paid_slot(
+    google_client, monkeypatch, disconnect
+):
+    client, fake = google_client
+    entered = threading.Event()
+
+    async def blocked_end(**kwargs):
+        if "audio" in kwargs or "activity_start" in kwargs:
+            return
+        assert set(kwargs) == {"activity_end"}
+        entered.set()
+        await asyncio.Event().wait()
+
+    fake.session.send_realtime_input = blocked_end
+    slots = ObservedSlots()
+    monkeypatch.setattr(main, "_audio_session_slots", slots)
+    monkeypatch.setattr(main, "_GOOGLE_SEND_TIMEOUT_SECONDS", 0.05)
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        websocket.send_bytes(b"\0\0")
+        websocket.send_json({"type": "stop"})
+        assert entered.wait(1)
+        if disconnect:
+            websocket.close()
+        else:
+            assert _receive_app_message(websocket)["code"] == "google_timeout"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                _receive_app_message(websocket)
+            assert closed.value.code == 1011
+        assert fake.closed_event.wait(1)
+        assert slots.released.wait(1)
+    assert fake.session.closed
+
+
+@pytest.mark.parametrize("trigger", ["stop", "session_limit", "upstream"])
+@pytest.mark.parametrize("slow_close", [False, True])
+def test_disconnect_during_final_drain_cancels_paid_request_without_retry(
+    google_client, monkeypatch, trigger, slow_close
+):
+    client, fake = google_client
+    fake.translation_release = threading.Event()
+    fake.exit_hangs = slow_close
+    fake.session = StopSequenceSession([(0, "přijatý text")])
+    monkeypatch.setattr(main, "_GOOGLE_CLOSE_TIMEOUT_SECONDS", 0.3)
+    slots = ObservedSlots()
+    monkeypatch.setattr(main, "_audio_session_slots", slots)
+    if trigger == "session_limit":
+        monkeypatch.setattr(main, "_SESSION_MAX_SECONDS", 0.05)
+    if trigger == "upstream":
+
+        class FailedSession(FakeGoogleSession):
+            def receive(self):
+                async def turn():
+                    yield _event(final="přijatý text", turn_complete=True)
+                    raise ValueError("provider failure")
+
+                return turn()
+
+        fake.session = FailedSession()
+
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        if trigger != "upstream":
+            websocket.send_bytes(b"\0\0")
+        if trigger == "stop":
+            websocket.send_json({"type": "stop"})
+        else:
+            assert _receive_app_message(websocket)["type"] == "error"
+        assert fake.translation_started.wait(1)
+        websocket.close()
+        # Cancellation must not wait for a stalled connection.__aexit__().
+        assert fake.translation_cancelled.wait(0.15)
+        assert fake.closed_event.wait(1)
+        assert slots.released.wait(1)
+    assert len(fake.translation_calls) == 1
+
+
+def test_shutdown_deadline_cancels_final_drain_and_releases_slot(
+    google_client, monkeypatch
+):
+    client, fake = google_client
+    fake.session = StopSequenceSession([(0, "přijatý text")])
+    fake.translation_release = threading.Event()
+    slots = ObservedSlots()
+    monkeypatch.setattr(main, "_audio_session_slots", slots)
+    monkeypatch.setattr(main, "_SHUTDOWN_TIMEOUT_SECONDS", 0.05)
+    with client.websocket_connect(
+        "/ws/audio", headers={"origin": "http://testserver"}
+    ) as websocket:
+        assert _receive_app_message(websocket) == {"type": "ready"}
+        websocket.send_bytes(b"\0\0")
+        websocket.send_json({"type": "stop"})
+        assert fake.translation_started.wait(1)
+        assert _receive_app_message(websocket)["code"] == "google_timeout"
+        with pytest.raises(WebSocketDisconnect):
+            _receive_app_message(websocket)
+        assert fake.translation_cancelled.wait(1)
+        assert slots.released.wait(1)
+
+
+@pytest.mark.parametrize("phase", ["setup", "receive"])
+def test_provider_exception_payload_and_chain_never_enter_logs(
+    google_client, caplog, phase
+):
+    client, fake = google_client
+    marker = "PRIVATE_TRANSCRIPT_NEVER_LOG"
+    failure = ValueError(f"Failed to parse response: {marker}")
+    failure.__cause__ = RuntimeError(f"raw payload: {marker}")
+    if phase == "setup":
+        fake.connect_error = failure
+    else:
+
+        class FailedSession(FakeGoogleSession):
+            def receive(self):
+                async def turn():
+                    raise failure
+                    yield  # pragma: no cover
+
+                return turn()
+
+        fake.session = FailedSession()
+    with caplog.at_level("ERROR", logger="realtime_translator"):
+        with client.websocket_connect(
+            "/ws/audio", headers={"origin": "http://testserver"}
+        ) as websocket:
+            if phase == "receive":
+                assert _receive_app_message(websocket) == {"type": "ready"}
+            assert _receive_app_message(websocket)["code"] == "session_failed"
+            with pytest.raises(WebSocketDisconnect):
+                _receive_app_message(websocket)
+    assert "ValueError" in caplog.text
+    assert marker not in caplog.text
+    assert not any(record.exc_info for record in caplog.records)
