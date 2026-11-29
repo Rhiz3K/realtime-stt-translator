@@ -1,0 +1,237 @@
+{
+  "date": "2026-11-29",
+  "browser": "Google Chrome 158.0.8127.88 (desktop Linux)",
+  "app_revision": "22adef88b5274faaeea88457e0b9202cd25dfd18",
+  "dataset": "google/fleurs",
+  "dataset_revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+  "manifest": "../manifest.json",
+  "recognition": {
+    "api": "Native browser SpeechRecognition",
+    "language": "cs-CZ",
+    "endpoint": "/ws/transcript",
+    "input": "Mono 16 kHz PCM WAV, file-backed Chrome capture, 1 s leading and 2 s trailing silence, one fresh browser profile per clip.",
+    "observed": "An audio MediaStreamTrack reached the native start method and the native start event fired once in every trial. The application callback recorded its hypotheses and finals.",
+    "fallback": "The backup /ws/audio route was blocked before sending audio.",
+    "translation": "The local server used the benchmark translation fixture. These trials measure Czech STT only."
+  },
+  "scoring": {
+    "word_errors": "Levenshtein distance over Unicode NFC, casefolded word tokens. The final text of each clip is scored in memory.",
+    "missing_final": "All reference words count as deletions for the all-clips score. Per-clip word_edits is null when no final arrived.",
+    "time": "First nonempty Czech result from acoustic onset and last Czech final from acoustic end. Each percentile uses successful clips only (R-7)."
+  },
+  "runs": [
+    {
+      "run": 1,
+      "clock": "First received 100 ms PCM frame, adjusted for frame length, prepended silence and acoustic bounds.",
+      "summary": {
+        "trials": 8,
+        "clips_with_final": 7,
+        "word_edits_with_final": 18,
+        "reference_words_with_final": 92,
+        "all_word_edits": 34,
+        "all_reference_words": 108,
+        "all_wer_percent": 31.48,
+        "first_stt": {
+          "n": 7,
+          "p50_ms": 603,
+          "p95_ms": 2120.4
+        },
+        "final_stt": {
+          "n": 7,
+          "p50_ms": 1390,
+          "p95_ms": 3515.3
+        }
+      },
+      "clips": [
+        {
+          "id": "1827",
+          "reference_words": 16,
+          "interims": 0,
+          "finals": 0,
+          "word_edits": null,
+          "first_stt_ms": null,
+          "final_stt_ms": null,
+          "application_errors": [
+            "no-results"
+          ],
+          "native_errors": [
+            "aborted"
+          ],
+          "fallback_blocked": true
+        },
+        {
+          "id": "1945",
+          "reference_words": 12,
+          "interims": 14,
+          "finals": 1,
+          "word_edits": 1,
+          "first_stt_ms": 2742,
+          "final_stt_ms": 4382
+        },
+        {
+          "id": "1697",
+          "reference_words": 14,
+          "interims": 29,
+          "finals": 1,
+          "word_edits": 3,
+          "first_stt_ms": 632,
+          "final_stt_ms": 1382
+        },
+        {
+          "id": "1866",
+          "reference_words": 16,
+          "interims": 33,
+          "finals": 1,
+          "word_edits": 2,
+          "first_stt_ms": 556,
+          "final_stt_ms": 1452
+        },
+        {
+          "id": "1988",
+          "reference_words": 13,
+          "interims": 26,
+          "finals": 1,
+          "word_edits": 4,
+          "first_stt_ms": 603,
+          "final_stt_ms": 1386
+        },
+        {
+          "id": "1748",
+          "reference_words": 9,
+          "interims": 21,
+          "finals": 1,
+          "word_edits": 1,
+          "first_stt_ms": 551,
+          "final_stt_ms": 1335
+        },
+        {
+          "id": "819",
+          "reference_words": 9,
+          "interims": 11,
+          "finals": 1,
+          "word_edits": 0,
+          "first_stt_ms": 670,
+          "final_stt_ms": 1390
+        },
+        {
+          "id": "431",
+          "reference_words": 19,
+          "interims": 38,
+          "finals": 1,
+          "word_edits": 7,
+          "first_stt_ms": 585,
+          "final_stt_ms": 1493
+        }
+      ]
+    },
+    {
+      "run": 2,
+      "clock": "Browser worklet time aligned to the verified WAV by maximum correlation of log RMS over 20 ms windows. The second pass supplies the reported latency.",
+      "summary": {
+        "trials": 8,
+        "clips_with_final": 8,
+        "word_edits_with_final": 20,
+        "reference_words_with_final": 108,
+        "all_word_edits": 20,
+        "all_reference_words": 108,
+        "all_wer_percent": 18.52,
+        "first_stt": {
+          "n": 8,
+          "p50_ms": 627.5,
+          "p95_ms": 1290.9
+        },
+        "final_stt": {
+          "n": 8,
+          "p50_ms": 1421.5,
+          "p95_ms": 1538.0
+        }
+      },
+      "clips": [
+        {
+          "id": "1827",
+          "reference_words": 16,
+          "interims": 28,
+          "finals": 1,
+          "word_edits": 2,
+          "first_stt_ms": 702,
+          "final_stt_ms": 1560,
+          "envelope_correlation": 0.957
+        },
+        {
+          "id": "1945",
+          "reference_words": 12,
+          "interims": 24,
+          "finals": 1,
+          "word_edits": 1,
+          "first_stt_ms": 1608,
+          "final_stt_ms": 1420,
+          "envelope_correlation": 0.987
+        },
+        {
+          "id": "1697",
+          "reference_words": 14,
+          "interims": 29,
+          "finals": 1,
+          "word_edits": 3,
+          "first_stt_ms": 662,
+          "final_stt_ms": 1423,
+          "envelope_correlation": 0.97
+        },
+        {
+          "id": "1866",
+          "reference_words": 16,
+          "interims": 33,
+          "finals": 1,
+          "word_edits": 2,
+          "first_stt_ms": 588,
+          "final_stt_ms": 1497,
+          "envelope_correlation": 0.934
+        },
+        {
+          "id": "1988",
+          "reference_words": 13,
+          "interims": 26,
+          "finals": 1,
+          "word_edits": 4,
+          "first_stt_ms": 624,
+          "final_stt_ms": 1407,
+          "envelope_correlation": 0.958
+        },
+        {
+          "id": "1748",
+          "reference_words": 9,
+          "interims": 21,
+          "finals": 1,
+          "word_edits": 1,
+          "first_stt_ms": 597,
+          "final_stt_ms": 1349,
+          "envelope_correlation": 0.975
+        },
+        {
+          "id": "819",
+          "reference_words": 9,
+          "interims": 11,
+          "finals": 1,
+          "word_edits": 0,
+          "first_stt_ms": 631,
+          "final_stt_ms": 1389,
+          "envelope_correlation": 0.968
+        },
+        {
+          "id": "431",
+          "reference_words": 19,
+          "interims": 38,
+          "finals": 1,
+          "word_edits": 7,
+          "first_stt_ms": 592,
+          "final_stt_ms": 1485,
+          "envelope_correlation": 0.98
+        }
+      ]
+    }
+  ],
+  "safari": {
+    "trials": 0,
+    "reason": "No accessible macOS or iOS device with Safari."
+  }
+}
