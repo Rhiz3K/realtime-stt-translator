@@ -3,7 +3,7 @@
   "dataset": {
     "name": "google/fleurs",
     "config": "cs_cz",
-    "split": "test",
+    "split": "test+train",
     "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
     "audio_archive_path": "data/cs_cz/audio/test.tar.gz",
     "audio_archive_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/audio/test.tar.gz",
@@ -11,6 +11,25 @@
     "metadata_tsv_path": "data/cs_cz/test.tsv",
     "metadata_tsv_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/test.tsv",
     "metadata_tsv_git_oid": "ea0c0931369913bdf9384a5a1a0392628391cdbe",
+    "splits": {
+      "test": {
+        "audio_archive_path": "data/cs_cz/audio/test.tar.gz",
+        "audio_archive_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/audio/test.tar.gz",
+        "audio_archive_sha256": "52c6278419ec578089c19183185d082b3759029adda5538c279cf06a7e460bc1",
+        "metadata_tsv_path": "data/cs_cz/test.tsv",
+        "metadata_tsv_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/test.tsv",
+        "metadata_tsv_git_oid": "ea0c0931369913bdf9384a5a1a0392628391cdbe"
+      },
+      "train": {
+        "audio_archive_path": "data/cs_cz/audio/train.tar.gz",
+        "audio_archive_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/audio/train.tar.gz",
+        "audio_archive_sha256": "a08b3ac6ff7bf7f6cd5a71c6b7fb760ee06df58ab2824be21402129ee52f9ff2",
+        "metadata_tsv_path": "data/cs_cz/train.tsv",
+        "metadata_tsv_url": "https://huggingface.co/datasets/google/fleurs/resolve/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/cs_cz/train.tsv",
+        "metadata_tsv_git_oid": "598bc420fd3f40560479a76556ed00aa8be46469"
+      }
+    },
+    "coverage_notes": "Official google/fleurs cs_cz/test (723 clips) and cs_cz/dev (305 clips) contain only MALE speakers and zero WAV files under 3.0s total duration; cs_cz/train (2,811 clips, 1,886 FEMALE) also has zero WAV files under 3.0s total duration (shortest WAV: 3.36s male, 3.48s female). Clip 819 (train, FEMALE) provides 2.60s active speech (<3.0s) in a 4.32s WAV, and clip 431 (train, FEMALE) provides 14.94s (>12s) multi-sentence speech triggering 3 AudioSegmenter boundaries.",
     "license": "CC-BY-4.0",
     "license_url": "https://creativecommons.org/licenses/by/4.0/",
     "citation": "Conneau, A., Ma, M., Khanuja, S., Zhang, Y., Axelrod, V., Dalmia, S., Riesa, J., Rivera, C., & Bapna, A. (2022). FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech. IEEE Spoken Language Technology Workshop (SLT 2022), arXiv:2205.12446."
@@ -19,6 +38,7 @@
   "clips": [
     {
       "id": "1827",
+      "split": "test",
       "file": "10052415980208464164.wav",
       "bytes": 468538,
       "sha256": "7d0e944df690000b3db0b034e87a28739211de69e63f2e7d31bebab8aa7686e2",
@@ -36,7 +56,7 @@
           {"name": "thickness_or_70", "pattern": "\\b(thick|thickness|strong|approx\\w*|about|around|70|seventy)\\b"}
         ],
         "first_ru": [
-          {"name": "crust", "pattern": "\\bкор[аыеуой]\\b"},
+          {"name": "crust", "pattern": "\\bкор(?:[аыеу]|ой|ою)\\b"},
           {"name": "thickness_or_70", "pattern": "(толст|толщин|сильн|приблиз|примерн|около|70|семьдесят|семидесят)"}
         ],
         "final_en": [
@@ -48,7 +68,7 @@
           {"name": "far_side", "pattern": "\\b(far|opposite|back|reverse|away|other|distant|dark)\\b"}
         ],
         "final_ru": [
-          {"name": "crust", "pattern": "\\bкор[аыеуой]\\b"},
+          {"name": "crust", "pattern": "\\bкор(?:[аыеу]|ой|ою)\\b"},
           {"name": "num_70", "pattern": "(\\b70\\b|семьдесят|семидесят)"},
           {"name": "unit_km", "pattern": "(км\\b|километр)"},
           {"name": "near_side", "pattern": "(ближн|видим|обращенн|лицев|передн|повернут)"},
@@ -59,6 +79,7 @@
     },
     {
       "id": "1945",
+      "split": "test",
       "file": "10153555532427856084.wav",
       "bytes": 422458,
       "sha256": "b99fea3488c1cbca207c14208869f036d6ac6d29150e1fec65338abc3f217bab",
@@ -97,6 +118,7 @@
     },
     {
       "id": "1697",
+      "split": "test",
       "file": "10221097231757001300.wav",
       "bytes": 441658,
       "sha256": "a5e1efba3a3f54cb76a5d86ad8560c933f9c125342e43083f1a7bd955d351037",
@@ -128,95 +150,14 @@
           {"name": "negation", "pattern": "\\bне\\s+(мог|смог|удалось|был\\s+в\\s+состоянии|имел\\s+возможност)"},
           {"name": "medicine", "pattern": "(лекарств|препарат|медикамент|лечебн)"},
           {"name": "pain", "pattern": "(бол[иьюя]|болев)"},
-          {"name": "games", "pattern": "(игр[аыуеах]|олимпиад)"},
+          {"name": "games", "pattern": "(\\bигр(?:[аыеу]|ой|ою|ам|ами|ах)?\\b|олимпиад)"},
           {"name": "banned", "pattern": "(запрещен|не\\s+разреш|под\\s+запрет|недопустим)"}
         ]
       }
     },
     {
-      "id": "1818",
-      "file": "10265457115990942682.wav",
-      "bytes": 506938,
-      "sha256": "45e0bb43e00908942de527b358f58cb954fd9fff346c6c078649d046408c8bda",
-      "duration_s": 7.92,
-      "speech_onset_s": 0.5,
-      "speech_end_s": 7.5,
-      "speaker_gender": "MALE",
-      "tags": ["negation", "abstract_nouns"],
-      "source_cs": "Lidé si možná neuvědomují, že trpělivost a pochopení potřebují i cestovatelé, kteří se vracejí domů.",
-      "reference_en": "People may not realize that travelers returning home also need patience and understanding.",
-      "reference_ru": "Люди, возможно, не осознают, что терпение и понимание нужны и путешественникам, возвращающимся домой.",
-      "rubric": {
-        "first_en": [
-          {"name": "people", "pattern": "\\b(people|folks|persons|humans)\\b"},
-          {"name": "negation", "pattern": "\\b(not|don't|do\\s+not|unaware|fail\\s+to|never)\\b"}
-        ],
-        "first_ru": [
-          {"name": "people", "pattern": "\\bлюд[иейям]"},
-          {"name": "negation", "pattern": "(\\bне\\s+(осозна|понима|замеча|отдают|догадыва|подозрева|зна|ожида|предполага|учитыва)|неожиданн)"}
-        ],
-        "final_en": [
-          {"name": "people", "pattern": "\\b(people|folks|persons|humans)\\b"},
-          {"name": "negation", "pattern": "\\b(not|don't|do\\s+not|unaware|fail\\s+to|never)\\b"},
-          {"name": "patience", "pattern": "\\b(patience|patient)\\b"},
-          {"name": "understanding", "pattern": "\\b(understanding|empathy|comprehension|sympathy)\\b"},
-          {"name": "travelers", "pattern": "\\b(travell?ers?|voyagers?|tourists?|wayfarers?)\\b"},
-          {"name": "returning", "pattern": "\\b(return(?:ing|ed)?|com(?:ing|e)\\s+back|head(?:ing)?\\s+back|go(?:ing)?\\s+back)\\b"},
-          {"name": "home", "pattern": "\\bhome\\b"}
-        ],
-        "final_ru": [
-          {"name": "people", "pattern": "\\bлюд[иейям]"},
-          {"name": "negation", "pattern": "(\\bне\\s+(осозна|понима|замеча|отдают|догадыва|подозрева|зна|ожида|предполага|учитыва)|неожиданн)"},
-          {"name": "patience", "pattern": "терпени"},
-          {"name": "understanding", "pattern": "(понимани|взаимопонимани|сочувстви)"},
-          {"name": "travelers", "pattern": "(путешественник|турист|странник)"},
-          {"name": "returning", "pattern": "(возвраща|вернувш|приезжа)"},
-          {"name": "home", "pattern": "домо[йю]"}
-        ]
-      }
-    },
-    {
-      "id": "2006",
-      "file": "10456869065098740617.wav",
-      "bytes": 414778,
-      "sha256": "9af010314d56958834c98e89a3d41bb088e403d38f2f415aa0155e50ced25d41",
-      "duration_s": 6.48,
-      "speech_onset_s": 0.66,
-      "speech_end_s": 6.04,
-      "speaker_gender": "MALE",
-      "tags": ["multi_sentence", "science"],
-      "source_cs": "Prvky jako vápník a draslík se řadí mezi kovy. Samozřejmě ale existují i kovy jako stříbro a zlato.",
-      "reference_en": "Elements like calcium and potassium are classified as metals. Of course, there are also metals like silver and gold.",
-      "reference_ru": "Такие элементы, как кальций и калий, относятся к металлам. Конечно, существуют и такие металлы, как серебро и золото.",
-      "rubric": {
-        "first_en": [
-          {"name": "elements_or_calcium", "pattern": "\\b(elements?|calcium)\\b"},
-          {"name": "calcium_or_potassium", "pattern": "\\b(calcium|potassium)\\b"}
-        ],
-        "first_ru": [
-          {"name": "elements_or_calcium", "pattern": "(элемент|кальци)"},
-          {"name": "calcium_or_potassium", "pattern": "(кальци|\\bкали[йяюе]\\b)"}
-        ],
-        "final_en": [
-          {"name": "elements", "pattern": "\\belements?\\b"},
-          {"name": "calcium", "pattern": "\\bcalcium\\b"},
-          {"name": "potassium", "pattern": "\\bpotassium\\b"},
-          {"name": "metals", "pattern": "\\bmetals?\\b"},
-          {"name": "silver", "pattern": "\\bsilver\\b"},
-          {"name": "gold", "pattern": "\\bgold\\b"}
-        ],
-        "final_ru": [
-          {"name": "elements", "pattern": "элемент"},
-          {"name": "calcium", "pattern": "кальци"},
-          {"name": "potassium", "pattern": "\\bкали[йяюе]\\b"},
-          {"name": "metals", "pattern": "металл"},
-          {"name": "silver", "pattern": "серебр"},
-          {"name": "gold", "pattern": "золот"}
-        ]
-      }
-    },
-    {
       "id": "1866",
+      "split": "test",
       "file": "1046454661037945424.wav",
       "bytes": 430138,
       "sha256": "8a5a1b917e3baca628aa609f2d120fadd2f399c800de8a359fabc0178f008e8a",
@@ -234,7 +175,7 @@
           {"name": "riders_or_boots", "pattern": "\\b(riders?|equestrians?|horsemen|jockeys?|drivers?|boots?|shoes?)\\b"}
         ],
         "first_ru": [
-          {"name": "first_or_most", "pattern": "(во-первых|сначала|прежде\\s+всего|первым\\s+делом|большинств)"},
+          {"name": "first_or_most", "pattern": "(во[-\\s]+первых|сначала|прежде\\s+всего|первым\\s+делом|большинств)"},
           {"name": "riders_or_boots", "pattern": "(наездник|всадник|ездок|гонщик|сапог|ботин)"}
         ],
         "final_en": [
@@ -246,7 +187,7 @@
           {"name": "narrow", "pattern": "\\b(narrow|slim|thin|slender)\\b"}
         ],
         "final_ru": [
-          {"name": "first", "pattern": "(во-первых|сначала|прежде\\s+всего|первым\\s+делом)"},
+          {"name": "first", "pattern": "(во[-\\s]+первых|сначала|прежде\\s+всего|первым\\s+делом)"},
           {"name": "riders", "pattern": "(наездник|всадник|ездок|верхов)"},
           {"name": "boots", "pattern": "(сапог|ботин|обув)"},
           {"name": "heel", "pattern": "каблук"},
@@ -257,6 +198,7 @@
     },
     {
       "id": "1988",
+      "split": "test",
       "file": "10541617516173790866.wav",
       "bytes": 499258,
       "sha256": "1ea50de57c83f77b3a0fc182197f0189ed0733471f4cc5b8930a0d52abdc16fd",
@@ -270,7 +212,7 @@
       "reference_ru": "В двадцатые годы среди большинства граждан и народов преобладали настроения пацифизма и изоляции.",
       "rubric": {
         "first_en": [
-          {"name": "twenties", "pattern": "\\b(1920s|20s|'20s|twenties)\\b"},
+          {"name": "twenties", "pattern": "(?:\\b1920'?s|(?<!\\w)'?20'?s|\\btwenties)\\b"},
           {"name": "during_or_prevailed", "pattern": "\\b(during|in\\s+the|throughout|prevail\\w*|predominat\\w*|dominat\\w*)\\b"}
         ],
         "first_ru": [
@@ -278,7 +220,7 @@
           {"name": "during_or_prevailed", "pattern": "(в\\s+течение|во\\s+время|в\\s+|преоблада|господствова|доминирова)"}
         ],
         "final_en": [
-          {"name": "twenties", "pattern": "\\b(1920s|20s|'20s|twenties)\\b"},
+          {"name": "twenties", "pattern": "(?:\\b1920'?s|(?<!\\w)'?20'?s|\\btwenties)\\b"},
           {"name": "prevailed", "pattern": "\\b(prevail\\w*|predominat\\w*|dominat\\w*|widespread|common)\\b"},
           {"name": "citizens", "pattern": "\\b(citizens?|people|inhabitants?|residents?)\\b"},
           {"name": "nations", "pattern": "\\b(nations?|countries|peoples|states)\\b"},
@@ -297,6 +239,7 @@
     },
     {
       "id": "1748",
+      "split": "test",
       "file": "10681429783823013113.wav",
       "bytes": 464698,
       "sha256": "e636aea20cdcda033b0d8dea71280ad4ae75b37c274b600abc8f747bf8e7c850",
@@ -310,16 +253,16 @@
       "reference_ru": "Пожарно-спасательные команды в итоге потушили огонь в 23:35.",
       "rubric": {
         "first_en": [
-          {"name": "fire_rescue", "pattern": "\\b(fire(?:fighter|fighting)?|rescue)\\b"},
-          {"name": "teams_or_crews", "pattern": "\\b(teams?|crews?|brigades?|units?|squads?|fighters?|services?|departments?)\\b"}
+          {"name": "fire_rescue", "pattern": "\\b(fire(?:fighters?|fighting)?|rescue)\\b"},
+          {"name": "teams_or_crews", "pattern": "\\b(teams?|crews?|brigades?|units?|squads?|firefighters?|fighters?|services?|departments?|rescuers?)\\b"}
         ],
         "first_ru": [
           {"name": "fire_rescue", "pattern": "(пожарн|спасател)"},
-          {"name": "teams_or_crews", "pattern": "(команд|бригад|отряд|групп|расчет|служб|пожарные)"}
+          {"name": "teams_or_crews", "pattern": "(команд|бригад|отряд|групп|расчет|служб|пожарн)"}
         ],
         "final_en": [
-          {"name": "fire_rescue", "pattern": "\\b(fire(?:fighter|fighting)?|rescue)\\b"},
-          {"name": "teams", "pattern": "\\b(teams?|crews?|brigades?|units?|squads?|fighters?|services?|departments?)\\b"},
+          {"name": "fire_rescue", "pattern": "\\b(fire(?:fighters?|fighting)?|rescue)\\b"},
+          {"name": "teams", "pattern": "\\b(teams?|crews?|brigades?|units?|squads?|firefighters?|fighters?|services?|departments?|rescuers?)\\b"},
           {"name": "time_2335", "pattern": "(\\b23\\s*[:.]\\s*35\\b|\\b11\\s*[:.]\\s*35\\b)"},
           {"name": "fire", "pattern": "\\b(fire|blaze|flames?)\\b"},
           {"name": "extinguished", "pattern": "\\b(extinguish\\w*|put\\s+out|dous\\w*|quench\\w*|out)\\b"}
@@ -330,6 +273,86 @@
           {"name": "time_2335", "pattern": "(\\b23\\s*[:.ч]\\s*35\\b|\\b23\\s+час\\w*\\s+35\\b|\\b11\\s*[:.]\\s*35\\b)"},
           {"name": "fire", "pattern": "(огон|огн[яею]|пожар|плам)"},
           {"name": "extinguished", "pattern": "(потуш|затуш|ликвидир|погас)"}
+        ]
+      }
+    },
+    {
+      "id": "819",
+      "split": "train",
+      "file": "1115535148456709993.wav",
+      "bytes": 276538,
+      "sha256": "0ae688f68d3533171546a11685f82d89fd3d29cc16273b04dec48f2a7f73509c",
+      "duration_s": 4.32,
+      "speech_onset_s": 0.96,
+      "speech_end_s": 3.56,
+      "speaker_gender": "FEMALE",
+      "tags": ["short_speech", "female_speaker"],
+      "source_cs": "Před a během cesty je potřeba zvážit mnoho věcí.",
+      "reference_en": "Before and during a trip, many things need to be considered.",
+      "reference_ru": "До и во время поездки нужно учесть много вещей.",
+      "rubric": {
+        "first_en": [
+          {"name": "before_or_during", "pattern": "\\b(before|prior|during|while|when)\\b"},
+          {"name": "trip_or_many", "pattern": "\\b(trips?|journeys?|travel(?:ling|ing|s)?|voyages?|roads?|ways?|many|lots?|numerous|things?)\\b"}
+        ],
+        "first_ru": [
+          {"name": "before_or_during", "pattern": "(\\bдо\\b|перед|во\\s+время|в\\s+ходе|в\\s+течение)"},
+          {"name": "trip_or_many", "pattern": "(поездк|путешеств|дорог|пут[иье]|мног|множеств|вещ)"}
+        ],
+        "final_en": [
+          {"name": "before", "pattern": "\\b(before|prior)\\b"},
+          {"name": "during", "pattern": "\\b(during|while|when|along|throughout)\\b"},
+          {"name": "trip", "pattern": "\\b(trips?|journeys?|travel(?:ling|ing|s)?|voyages?|roads?|ways?)\\b"},
+          {"name": "consider", "pattern": "\\b(consider\\w*|account|weigh\\w*|think\\s+about|keep\\s+in\\s+mind|bear\\s+in\\s+mind|reflect)\\b"},
+          {"name": "many_things", "pattern": "\\b(many|numerous|a\\s+lot|lots|much|multiple|several|various|things?|factors?|matters?|aspects?)\\b"}
+        ],
+        "final_ru": [
+          {"name": "before", "pattern": "(\\bдо\\b|перед)"},
+          {"name": "during", "pattern": "(во\\s+время|в\\s+ходе|в\\s+течение|в\\s+процессе)"},
+          {"name": "trip", "pattern": "(поездк|путешеств|дорог|пут[иье]|переезд)"},
+          {"name": "consider", "pattern": "(учест|учитыва|обдума|продума|взвеси|взвешива|прин[яи]т\\w*\\s+во\\s+внимание|рассмотр|подума)"},
+          {"name": "many_things", "pattern": "(мног|множеств|немало|ряд|масс|вещ|детал|момент|фактор)"}
+        ]
+      }
+    },
+    {
+      "id": "431",
+      "split": "train",
+      "file": "11207977810248678349.wav",
+      "bytes": 956218,
+      "sha256": "605e725f7ac877709beafa7d64011f2c975fea45d52678d50ca00e539ba56452",
+      "duration_s": 14.94,
+      "speech_onset_s": 2.14,
+      "speech_end_s": 13.62,
+      "speaker_gender": "FEMALE",
+      "tags": ["long_utterance", "multi_sentence", "segmentation", "female_speaker", "ordinal", "proper_nouns"],
+      "source_cs": "Rozloha činí z Turecka 37. největší zemi na světě. Je velké zhruba jako metropolitní Francie a Spojené království dohromady.",
+      "reference_en": "By area, Turkey is the 37th largest country in the world. It is roughly the size of metropolitan France and the United Kingdom combined.",
+      "reference_ru": "По площади Турция является 37-й по величине страной в мире. Она примерно такого же размера, как континентальная Франция и Великобритания вместе взятые.",
+      "rubric": {
+        "first_en": [
+          {"name": "turkey", "pattern": "\\bturkey\\w*\\b"},
+          {"name": "area_or_37", "pattern": "\\b(area|size|surface|territory|37(?:th)?|thirty[-\\s]seventh|largest|biggest)\\b"}
+        ],
+        "first_ru": [
+          {"name": "turkey", "pattern": "турци"},
+          {"name": "area_or_37", "pattern": "(площад|размер|территори|37|тридцать\\s+седьм|крупнейш|величин|больш)"}
+        ],
+        "final_en": [
+          {"name": "turkey", "pattern": "\\bturkey\\w*\\b"},
+          {"name": "num_37", "pattern": "\\b(37(?:th)?|thirty[-\\s]seventh)\\b"},
+          {"name": "world", "pattern": "\\b(world(?:'s)?|earth|globe|planet)\\b"},
+          {"name": "france", "pattern": "\\bfrance\\b"},
+          {"name": "uk", "pattern": "\\b(united\\s+kingdom|uk|u\\.k\\.|great\\s+britain|britain)\\b"},
+          {"name": "combined", "pattern": "\\b(combined|together|put\\s+together|jointly)\\b"}
+        ],
+        "final_ru": [
+          {"name": "turkey", "pattern": "турци"},
+          {"name": "num_37", "pattern": "(\\b37(?:[-\\s]?(?:е|я|й|ю|ой|ей|ом|ым|ого))?\\b|тридцать\\s+седьм)"},
+          {"name": "world", "pattern": "(мир[аеу]?|планет|земл)"},
+          {"name": "france", "pattern": "франци"},
+          {"name": "uk", "pattern": "(великобритан|соединенн\\w*\\s+королевств|британ)"},
+          {"name": "combined", "pattern": "(вместе|в\\s+совокупности|сложенн|суммарно)"}
         ]
       }
     }

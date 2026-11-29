@@ -66,15 +66,85 @@
   window.AudioContext = window.webkitAudioContext = ReplayAudioContext;
   window.AudioWorkletNode = ReplayWorkletNode;
 
+  function hasVisibleColor(value) {
+    if (!value || value === "transparent") return false;
+    const slash = value.match(/\/\s*([\d.]+)%?\s*\)$/);
+    if (slash) return parseFloat(slash[1]) > 0;
+    const legacy = value.match(/^(?:rgba|hsla)\([^,]+,[^,]+,[^,]+,\s*([\d.]+)%?\s*\)$/i);
+    if (legacy) return parseFloat(legacy[1]) > 0;
+    return true;
+  }
+
+  function visibleText(node, text) {
+    if (!node || !node.isConnected || typeof text !== "string" || !text.trim() ||
+        node.textContent !== text ||
+        !node.checkVisibility({contentVisibilityAuto: true, opacityProperty: true, visibilityProperty: true})) {
+      return false;
+    }
+    const nodeStyle = getComputedStyle(node);
+    if (parseFloat(nodeStyle.fontSize) <= 0 || !hasVisibleColor(nodeStyle.color)) return false;
+    if (nodeStyle.webkitTextFillColor && !hasVisibleColor(nodeStyle.webkitTextFillColor)) return false;
+    const nodeRect = node.getBoundingClientRect();
+    if (nodeRect.width <= 0 || nodeRect.height <= 0) return false;
+
+    // Text rectangles reflect line wrapping. Intersect the viewport with each
+    // scroll or clipping ancestor so captions outside the history or viewport are excluded.
+    const vv = window.visualViewport;
+    let left = 0, top = 0;
+    let right = vv ? Math.min(document.documentElement.clientWidth, vv.width) : document.documentElement.clientWidth;
+    let bottom = vv ? Math.min(document.documentElement.clientHeight, vv.height) : document.documentElement.clientHeight;
+    for (let parent = node; parent && parent !== document.documentElement; parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      if (style.display === "inline") continue;
+      if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+      const rect = parent.getBoundingClientRect();
+      if (style.overflowX !== "visible") {
+        left = Math.max(left, rect.left + parent.clientLeft);
+        right = Math.min(right, rect.left + parent.clientLeft + parent.clientWidth);
+      }
+      if (style.overflowY !== "visible") {
+        top = Math.max(top, rect.top + parent.clientTop);
+        bottom = Math.min(bottom, rect.top + parent.clientTop + parent.clientHeight);
+      }
+    }
+    if (right <= left || bottom <= top) return false;
+
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const lines = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0);
+    return lines.length > 0 && lines.every(r => {
+      if (r.left < left - 1 || r.top < top - 1 || r.right > right + 1 || r.bottom > bottom + 1) {
+        return false;
+      }
+      const cy = Math.min(bottom - 0.5, Math.max(top + 0.5, (r.top + r.bottom) / 2));
+      const dx = Math.min(4, r.width / 4);
+      const xs = [
+        Math.min(right - 0.5, Math.max(left + 0.5, r.left + dx)),
+        Math.min(right - 0.5, Math.max(left + 0.5, (r.left + r.right) / 2)),
+        Math.min(right - 0.5, Math.max(left + 0.5, r.right - dx)),
+      ];
+      return xs.every(x => {
+        const hit = document.elementFromPoint(x, cy);
+        return !!hit && node.contains(hit);
+      });
+    });
+  }
+
   function recordPaint(kind, en, ru, wsMs, stillVisible) {
     state.rafs.push(new Promise((done) => {
+      // Validate visibility at the first frame (just before frame 1 paints), then
+      // record the timestamp in the nested rAF as a conservative upper bound so a
+      // caption visibly painted on frame 1 is not disqualified if replaced next frame.
       window.requestAnimationFrame(() => {
-        const dispMs = state.audioT0 === null ? 0 : performance.now() - state.audioT0;
-        state.captions.push({
-          kind, en, ru,
-          ws_ms: wsMs, displayed_ms: dispMs, raf_ms: Math.max(0, dispMs - wsMs), dom_ok: stillVisible(),
+        const visibleAtFirstFrame = stillVisible();
+        window.requestAnimationFrame(() => {
+          const dispMs = state.audioT0 === null ? 0 : performance.now() - state.audioT0;
+          state.captions.push({
+            kind, en, ru, ws_ms: wsMs, displayed_ms: dispMs,
+            raf_ms: Math.max(0, dispMs - wsMs), dom_ok: visibleAtFirstFrame,
+          });
+          done();
         });
-        done();
       });
     }));
   }
@@ -141,17 +211,19 @@
             const enNode = document.getElementById("live-en");
             const ruNode = document.getElementById("live-ru");
             recordPaint("interim", en, ru, wsMs, () =>
-              enNode?.checkVisibility() && ruNode?.checkVisibility()
-              && enNode.textContent === en && ruNode.textContent === ru);
+              visibleText(enNode, en) && visibleText(ruNode, ru));
             return r;
           },
           renderFinal(en, ru) {
             const wsMs = state.audioT0 === null ? 0 : performance.now() - state.audioT0;
+            const history = document.getElementById("history");
+            const prevFirst = history?.firstElementChild ?? null;
             const r = ui.renderFinal(en, ru);
-            const row = document.getElementById("history")?.firstElementChild;
+            const row = history?.firstElementChild ?? null;
+            const inserted = row && row !== prevFirst ? row : null;
             recordPaint("final", en, ru, wsMs, () =>
-              row?.checkVisibility() && row.querySelector(".result-en")?.textContent === en
-              && row.querySelector(".result-ru")?.textContent === ru);
+              visibleText(inserted?.querySelector(".result-en"), en) &&
+              visibleText(inserted?.querySelector(".result-ru"), ru));
             return r;
           },
           showError(code, msg) { state.errors.push(String(code)); return ui.showError(code, msg); },

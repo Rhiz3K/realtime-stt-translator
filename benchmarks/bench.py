@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import math
@@ -64,7 +65,8 @@ _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _ALPHA_RE = re.compile(r"[^\W\d_]", re.UNICODE)
 _COUNTER_KEYS = (
     "interim_received", "final_received", "interim_started", "final_started",
-    "interim_succeeded", "final_succeeded", "interim_failed", "final_failed",
+    "interim_succeeded", "final_succeeded", "final_reused",
+    "interim_failed", "final_failed",
     "interim_cancelled", "final_cancelled", "interim_withdrawn", "audio_bytes", "retries",
 )
 
@@ -99,51 +101,61 @@ def verify_samples_dir(samples_dir: Path, manifest: dict[str, Any]) -> tuple[lis
 
 
 def fetch_fleurs(dest_dir: Path, manifest: dict[str, Any], *, timeout_s: float = 120.0) -> list[str]:
-    """Stream-extract only the pinned manifest WAVs from HF test.tar.gz and verify SHA-256."""
+    """Stream-extract only the pinned manifest WAVs from HF split tarballs and verify SHA-256."""
     dest = dest_dir.expanduser().resolve()
     dest.mkdir(parents=True, exist_ok=True)
-    wanted = {
-        str(c["file"]): str(c["sha256"]).lower()
-        for c in manifest["clips"]
-        if not (dest / c["file"]).is_file() or sha256_file(dest / c["file"]).lower() != str(c["sha256"]).lower()
-    }
-    if not wanted:
+    ds = manifest["dataset"]
+    splits_meta = ds.get("splits") or {}
+    wanted_by_split: dict[str, dict[str, str]] = defaultdict(dict)
+    for c in manifest["clips"]:
+        fn, expected = str(c["file"]), str(c["sha256"]).lower()
+        target = dest / fn
+        if target.is_file() and sha256_file(target).lower() == expected:
+            continue
+        split = str(c.get("split") or ds.get("split", "test"))
+        wanted_by_split[split][fn] = expected
+    if not wanted_by_split:
         return []
-    req = urllib.request.Request(
-        str(manifest["dataset"]["audio_archive_url"]),
-        headers={"User-Agent": "realtime-stt-translator-benchmark/1.0"},
-    )
+
     extracted: list[str] = []
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp, tarfile.open(fileobj=resp, mode="r|gz") as tar:
-        for member in tar:
-            if not member.isfile():
-                continue
-            name = Path(member.name).name
-            expected = wanted.get(name)
-            if expected is None:
-                continue
-            src = tar.extractfile(member)
-            if src is None:
-                continue
-            tmp = dest / f".{name}.tmp"
-            digest = hashlib.sha256()
-            try:
-                with tmp.open("wb") as out:
-                    while chunk := src.read(65536):
-                        digest.update(chunk)
-                        out.write(chunk)
-                if digest.hexdigest().lower() != expected:
-                    raise ValueError(f"SHA-256 mismatch for downloaded {name}")
-                tmp.replace(dest / name)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
-            extracted.append(name)
-            del wanted[name]
-            if not wanted:
-                break
-    if wanted:
-        raise RuntimeError(f"Archive ended before extracting: {sorted(wanted)}")
+    for split, wanted in wanted_by_split.items():
+        archive_url = str(
+            (splits_meta.get(split) or {}).get("audio_archive_url") or ds["audio_archive_url"]
+        )
+        req = urllib.request.Request(
+            archive_url,
+            headers={"User-Agent": "realtime-stt-translator-benchmark/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp, tarfile.open(fileobj=resp, mode="r|gz") as tar:
+            for member in tar:
+                if not member.isfile():
+                    continue
+                name = Path(member.name).name
+                expected = wanted.get(name)
+                if expected is None:
+                    continue
+                src = tar.extractfile(member)
+                if src is None:
+                    continue
+                tmp = dest / f".{name}.tmp"
+                digest = hashlib.sha256()
+                try:
+                    with tmp.open("wb") as out:
+                        while chunk := src.read(65536):
+                            digest.update(chunk)
+                            out.write(chunk)
+                    if digest.hexdigest().lower() != expected:
+                        raise ValueError(f"SHA-256 mismatch for downloaded {name}")
+                    tmp.replace(dest / name)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                extracted.append(name)
+                del wanted[name]
+                if not wanted:
+                    break
+        if wanted:
+            raise RuntimeError(f"Archive for split {split!r} ended before extracting: {sorted(wanted)}")
     return extracted
 
 
@@ -304,21 +316,22 @@ class DiagnosticsLog:
             s = self._sessions.get(sid)
             if s is None:
                 s = {
-                    "session_id": sid, "outcome": "unknown", "closed": False,
+                    "session_id": sid, "outcome": "unclosed", "closed": False,
                     "first_stt_ms": None, "counts": dict.fromkeys(_COUNTER_KEYS, 0),
                     "queue_ms": [], "translation_ms_interim": [], "translation_ms_final": [],
                     "usage_events": [], "stt_usage": [], "errors": [],
                 }
                 self._sessions[sid] = s
                 self._order.append(sid)
-            if ev == "stt_progress" and s["first_stt_ms"] is None and isinstance(rec.get("first_stt_ms"), int):
+            if ev == "stt_progress" and s["first_stt_ms"] is None and type(rec.get("first_stt_ms")) is int:
                 s["first_stt_ms"] = rec["first_stt_ms"]
             elif ev == "translation_succeeded":
-                if isinstance(rec.get("queue_ms"), int):
-                    s["queue_ms"].append(rec["queue_ms"])
-                if isinstance(rec.get("translation_ms"), int):
-                    key = "translation_ms_final" if rec.get("kind") == "final" else "translation_ms_interim"
-                    s[key].append(rec["translation_ms"])
+                if rec.get("reused") is not True:
+                    if type(rec.get("queue_ms")) is int:
+                        s["queue_ms"].append(rec["queue_ms"])
+                    if type(rec.get("translation_ms")) is int:
+                        key = "translation_ms_final" if rec.get("kind") == "final" else "translation_ms_interim"
+                        s[key].append(rec["translation_ms"])
             elif ev == "transcription_usage":
                 s["stt_usage"].append({
                     key: rec[key] for key in ("audio_ms", "input_tokens", "output_tokens")
@@ -327,8 +340,9 @@ class DiagnosticsLog:
             elif ev == "provider_usage":
                 s["usage_events"].append({
                     "model": rec.get("model") or "unknown", "kind": rec.get("kind") or "unknown",
-                    "input_tokens": rec.get("input_tokens"), "output_tokens": rec.get("output_tokens"),
-                    "cached_tokens": rec.get("cached_tokens"),
+                    "input_tokens": rec["input_tokens"] if type(rec.get("input_tokens")) is int else None,
+                    "output_tokens": rec["output_tokens"] if type(rec.get("output_tokens")) is int else None,
+                    "cached_tokens": rec["cached_tokens"] if type(rec.get("cached_tokens")) is int else None,
                 })
             elif ev in {"session_error", "session_exception", "upstream_error"}:
                 code = rec.get("error_code") or rec.get("error_kind")
@@ -337,7 +351,7 @@ class DiagnosticsLog:
             elif ev == "session_close":
                 s["outcome"] = str(rec.get("outcome") or "unknown")
                 for k in _COUNTER_KEYS:
-                    if isinstance(rec.get(k), int):
+                    if type(rec.get(k)) is int:
                         s["counts"][k] = rec[k]
                 s["closed"] = True
             self._cond.notify_all()
@@ -353,10 +367,10 @@ class DiagnosticsLog:
             while True:
                 new_ids = [sid for sid in self._order if sid not in prev_ids]
                 if new_ids and self._sessions[new_ids[-1]]["closed"]:
-                    return self._sessions[new_ids[-1]]
+                    return copy.deepcopy(self._sessions[new_ids[-1]])
                 rem = deadline - time.monotonic()
                 if rem <= 0:
-                    return self._sessions[new_ids[-1]] if new_ids else None
+                    return copy.deepcopy(self._sessions[new_ids[-1]]) if new_ids else None
                 self._cond.wait(timeout=min(0.2, rem))
 
 
@@ -483,8 +497,9 @@ def evaluate_trial(
     """Score displayed captions strictly in memory; retain only numbers, booleans, and anchor names."""
     rubric = clip["rubric"]
     onset_ms, end_ms = bounds["speech_onset_s"] * 1000.0, bounds["speech_end_s"] * 1000.0
+    all_captions = list(raw.get("captions") or [])
     captions = sorted(
-        (c for c in (raw.get("captions") or []) if c.get("dom_ok")),
+        (c for c in all_captions if c.get("dom_ok")),
         key=lambda c: c["displayed_ms"],
     )
     finals = [c for c in captions if c["kind"] == "final"]
@@ -515,9 +530,12 @@ def evaluate_trial(
             final_ok_ms = final_any_ms
 
     raf_ms = [round(float(c["raf_ms"]), 2) for c in captions]
-    dom_ok = bool(captions) and all(bool(c.get("dom_ok")) for c in captions)
+    dom_ok = bool(captions) and not any(
+        c.get("kind") == "final" and not c.get("dom_ok") for c in all_captions
+    )
     raw.pop("captions", None)  # Discard all caption text immediately.
 
+    srv_closed = bool(srv and srv.get("closed"))
     return {
         "clip_id": str(clip["id"]), "repeat": rep,
         "duration_s": bounds["duration_s"], "speech_onset_ms": round(onset_ms, 1), "speech_end_ms": round(end_ms, 1),
@@ -531,45 +549,60 @@ def evaluate_trial(
         "final_missing_en": missing_en, "final_missing_ru": missing_ru,
         "dom_verified": dom_ok, "raf_ms": raf_ms,
         "client_errors": list(raw.get("errors") or []), "fatal": raw.get("fatal"),
-        "server_outcome": srv["outcome"] if srv else "missing",
+        "server_session_closed": srv_closed,
+        "server_outcome": srv["outcome"] if srv_closed else ("unclosed" if srv else "missing"),
     }
 
 
 def aggregate_config(cfg_name: str, trials: list[dict[str, Any]], sessions: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(trials)
+    closed_sessions = [s for s in sessions if s.get("closed")]
+    unclosed_sessions = [s for s in sessions if not s.get("closed")]
+    sessions_unclosed = len(unclosed_sessions)
+    sessions_missing = max(0, total - len(sessions))
+    sessions_uncaptured = sessions_unclosed + sessions_missing
+
     counts = dict.fromkeys(_COUNTER_KEYS, 0)
     first_stt, queue_ms, tr_int, tr_fin = [], [], [], []
     outcomes: dict[str, int] = defaultdict(int)
     errors: dict[str, int] = defaultdict(int)
-    in_tok = out_tok = cache_tok = usage_n = 0
-    reported_fields: set[str] = set()
-    by_model: dict[str, dict[str, int]] = {}
+    token_totals = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0}
+    field_reported = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0}
+    usage_n = 0
+    by_model: dict[str, dict[str, int | None]] = {}
 
     for s in sessions:
-        outcomes[s["outcome"]] += 1
-        for k in _COUNTER_KEYS:
-            counts[k] += s["counts"].get(k, 0)
+        outcomes[s["outcome"] if s.get("closed") else "unclosed"] += 1
         first_stt.append(s["first_stt_ms"])
         queue_ms.extend(s["queue_ms"])
         tr_int.extend(s["translation_ms_interim"])
         tr_fin.extend(s["translation_ms_final"])
         for e in s["errors"]:
             errors[e] += 1
+    if sessions_missing > 0:
+        outcomes["missing"] += sessions_missing
+
+    # Usage numerator and PCM denominator are both restricted strictly to closed
+    # sessions so unclosed sessions never skew per-audio-minute rates.
+    for s in closed_sessions:
+        for k in _COUNTER_KEYS:
+            counts[k] += s["counts"].get(k, 0)
         for u in s["usage_events"]:
             usage_n += 1
-            b = by_model.setdefault(f"{u['model']}:{u['kind']}", {"events": 0, "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0})
-            b["events"] += 1
-            for field, acc in (("input_tokens", "in"), ("output_tokens", "out"), ("cached_tokens", "cache")):
+            b = by_model.setdefault(
+                f"{u['model']}:{u['kind']}",
+                {"events": 0, "input_tokens": None, "output_tokens": None, "cached_tokens": None},
+            )
+            b["events"] = (b["events"] or 0) + 1
+            for field in ("input_tokens", "output_tokens", "cached_tokens"):
                 val = u.get(field)
-                if isinstance(val, int):
-                    reported_fields.add(field)
-                    b[field] += val
-                    if acc == "in":
-                        in_tok += val
-                    elif acc == "out":
-                        out_tok += val
-                    else:
-                        cache_tok += val
+                if type(val) is int:
+                    field_reported[field] += 1
+                    token_totals[field] += val
+                    b[field] = val if b[field] is None else b[field] + val
+
+    excluded_unclosed_usage = sum(len(s.get("usage_events", [])) for s in unclosed_sessions)
+    excluded_unclosed_stt = sum(len(s.get("stt_usage", [])) for s in unclosed_sessions)
 
     audio_s = counts["audio_bytes"] / BYTES_PER_SEC
     audio_m = audio_s / 60.0
@@ -578,22 +611,56 @@ def aggregate_config(cfg_name: str, trials: list[dict[str, Any]], sessions: list
         return round(x / audio_m, 1) if audio_m > 0 else None
 
     rafs = [ms for t in trials for ms in t["raf_ms"]]
-    stt_usage = [entry for session in sessions for entry in session.get("stt_usage", [])]
+    stt_usage = [entry for session in closed_sessions for entry in session.get("stt_usage", [])]
     stt_per_minute = {
         key: per_min(sum(e[key] for e in stt_usage if key in e))
         if any(key in e for e in stt_usage) else None
         for key in ("audio_ms", "input_tokens", "output_tokens")
     }
 
+    started = counts["interim_started"] + counts["final_started"]
+    succeeded = counts["interim_succeeded"] + counts["final_succeeded"]
+    missing_provider_usage_calls = max(0, succeeded - usage_n)
+    missing_metadata = {
+        "provider_usage_missing_for_succeeded_calls": missing_provider_usage_calls,
+        "input_tokens_missing_events": usage_n - field_reported["input_tokens"],
+        "output_tokens_missing_events": usage_n - field_reported["output_tokens"],
+        "cached_tokens_missing_events": usage_n - field_reported["cached_tokens"],
+    }
+
     unknown_billing = [
         "USD cost is marked unknown; apply current provider rate cards (incl. service_tier='fast' and cached tokens) to observed counters.",
-        "OpenAI transcription usage is included when the completed item reports duration or tokens. Forwarded PCM duration is available for both providers.",
+        "OpenAI transcription usage is included when the completed item reports duration or tokens. Forwarded PCM duration is available for closed sessions on all providers.",
         "Cancelled, timed-out, failed, and retried translation requests emit no provider_usage event but may still incur provider charges.",
+        "Absent provider_usage events or omitted token fields (input_tokens, output_tokens, cached_tokens) are reported as unknown (null / n/a), never assumed to be zero.",
     ]
+    if cfg_name == "google":
+        unknown_billing.append(
+            "Gemini output_tokens includes thoughts_token_count when reported in usage_metadata; missing thinking/output/cached metadata and Gemini Live STT audio/token usage are unknown."
+        )
     if cfg_name == "openai_ws":
         unknown_billing.append("OpenAI WS warmup (response.create with generate=false) emits no provider_usage event.")
     if cfg_name.startswith("openai_"):
         unknown_billing.append("OpenAIAudioSession resamples to 24 kHz and pads final tails <100 ms to 100 ms before commit.")
+    if sessions_uncaptured > 0:
+        unknown_billing.append(
+            f"{sessions_uncaptured}/{total} trial session(s) were not captured as closed "
+            f"({sessions_unclosed} unclosed, {sessions_missing} missing); their usage "
+            f"({excluded_unclosed_usage} provider_usage, {excluded_unclosed_stt} stt_usage) and PCM are excluded from usage rates."
+        )
+    if missing_provider_usage_calls > 0:
+        unknown_billing.append(
+            f"{missing_provider_usage_calls}/{succeeded} succeeded translation call(s) emitted no provider_usage metadata; their token usage is unknown."
+        )
+    for field in ("input_tokens", "output_tokens", "cached_tokens"):
+        if 0 < field_reported[field] < usage_n:
+            unknown_billing.append(
+                f"{usage_n - field_reported[field]}/{usage_n} provider_usage event(s) omitted {field}; missing values are unknown and not counted as zero."
+            )
+
+    in_tok = token_totals["input_tokens"] if field_reported["input_tokens"] > 0 else None
+    cache_tok = token_totals["cached_tokens"] if field_reported["cached_tokens"] > 0 else None
+    out_tok = token_totals["output_tokens"] if field_reported["output_tokens"] > 0 else None
 
     return {
         "config": cfg_name,
@@ -621,24 +688,34 @@ def aggregate_config(cfg_name: str, trials: list[dict[str, Any]], sessions: list
             "queue_ms": summarize_latency(queue_ms, len(queue_ms)),
             "translation_ms_interim": summarize_latency(tr_int, len(tr_int)),
             "translation_ms_final": summarize_latency(tr_fin, len(tr_fin)),
+            "final_reused": counts["final_reused"],
             "outcomes": dict(outcomes),
             "errors": dict(errors),
         },
         "usage": {
+            "sessions_expected": total,
+            "sessions_captured": len(closed_sessions),
+            "sessions_unclosed": sessions_unclosed,
+            "sessions_missing": sessions_missing,
+            "sessions_uncaptured": sessions_uncaptured,
+            "excluded_unclosed_usage_events": excluded_unclosed_usage,
+            "excluded_unclosed_stt_usage_items": excluded_unclosed_stt,
             "audio_seconds": round(audio_s, 2), "audio_minutes": round(audio_m, 4),
             "stt_usage_items": len(stt_usage), "stt_reported_per_audio_min": stt_per_minute,
             "provider_usage_events": usage_n, "usage_events_per_audio_min": per_min(usage_n),
-            "input_tokens": in_tok if "input_tokens" in reported_fields else None,
-            "cached_tokens": cache_tok if "cached_tokens" in reported_fields else None,
-            "output_tokens": out_tok if "output_tokens" in reported_fields else None,
-            "input_tokens_per_audio_min": per_min(in_tok) if "input_tokens" in reported_fields else None,
-            "cached_tokens_per_audio_min": per_min(cache_tok) if "cached_tokens" in reported_fields else None,
-            "output_tokens_per_audio_min": per_min(out_tok) if "output_tokens" in reported_fields else None,
-            "started": counts["interim_started"] + counts["final_started"],
-            "succeeded": counts["interim_succeeded"] + counts["final_succeeded"],
+            "input_tokens": in_tok,
+            "cached_tokens": cache_tok,
+            "output_tokens": out_tok,
+            "input_tokens_per_audio_min": per_min(in_tok) if in_tok is not None else None,
+            "cached_tokens_per_audio_min": per_min(cache_tok) if cache_tok is not None else None,
+            "output_tokens_per_audio_min": per_min(out_tok) if out_tok is not None else None,
+            "started": started,
+            "succeeded": succeeded,
             "failed": counts["interim_failed"] + counts["final_failed"],
             "cancelled": counts["interim_cancelled"] + counts["final_cancelled"],
             "retries": counts["retries"],
+            "final_reused": counts["final_reused"],
+            "missing_metadata": missing_metadata,
             "by_model_kind": by_model,
             "billing": {"usd_estimated": None, "status": "unknown_requires_provider_rate_card", "unknown": unknown_billing},
         },
@@ -657,6 +734,11 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     def fmt_num(v: float | None) -> str:
         return "n/a" if v is None else f"{v:,.1f}"
+
+    def fmt_audio(u: dict[str, Any]) -> str:
+        base = f"{u['audio_seconds']:.1f}s ({u['sessions_captured']}/{u['sessions_expected']})"
+        return f"{base}, {u['sessions_uncaptured']} uncaptured" if u["sessions_uncaptured"] else base
+
     ds = report["dataset"]
     out = ["# `/ws/audio` Live Caption Benchmark", ""]
     if report["mode"] != "live":
@@ -678,17 +760,25 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     out += [
         "",
-        "| Config | STT (from first server PCM) | Queue | Translator (interim / final) | Audio | Translation tokens/min (in / cached / out) | Req (ok/fail/cancel/retry) | Billing |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Config | STT (from first server PCM) | Queue | Translator (interim / final) | Audio (closed sess) | Translation tokens/min (in / cached / out) | Calls (ok/fail/cancel/retry) | Final Reused | Billing |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
+    uncaptured_notes: list[str] = []
     for r in report["results"]:
         d, u = r["diagnostics"], r["usage"]
         out.append(
             f"| `{r['config']}` | {fmt_lat(d['first_stt_ms'])} | {fmt_lat(d['queue_ms'])} "
             f"| {fmt_lat(d['translation_ms_interim'])} ; {fmt_lat(d['translation_ms_final'])} "
-            f"| {u['audio_seconds']:.1f}s | {fmt_num(u['input_tokens_per_audio_min'])} / {fmt_num(u['cached_tokens_per_audio_min'])} / {fmt_num(u['output_tokens_per_audio_min'])} "
-            f"| {u['succeeded']}/{u['failed']}/{u['cancelled']}/{u['retries']} | `{u['billing']['status']}` |"
+            f"| {fmt_audio(u)} | {fmt_num(u['input_tokens_per_audio_min'])} / {fmt_num(u['cached_tokens_per_audio_min'])} / {fmt_num(u['output_tokens_per_audio_min'])} "
+            f"| {u['succeeded']}/{u['failed']}/{u['cancelled']}/{u['retries']} | {u['final_reused']} | `{u['billing']['status']}` |"
         )
+        if u["sessions_uncaptured"] > 0:
+            uncaptured_notes.append(
+                f"- `{r['config']}`: {u['sessions_uncaptured']}/{u['sessions_expected']} session(s) uncaptured "
+                f"({u['sessions_unclosed']} unclosed, {u['sessions_missing']} missing); excluded from usage and PCM rates."
+            )
+    if uncaptured_notes:
+        out += ["", "**Uncaptured sessions:**", *uncaptured_notes]
     out += ["", "**Unknown billing components:**"]
     seen: set[str] = set()
     for r in report["results"]:

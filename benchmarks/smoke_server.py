@@ -56,7 +56,10 @@ class _FakeGeminiClient:
         return SimpleNamespace(
             text=json.dumps(pair, ensure_ascii=False),
             usage_metadata=SimpleNamespace(
-                prompt_token_count=96, candidates_token_count=32, cached_content_token_count=None
+                prompt_token_count=96,
+                candidates_token_count=32,
+                thoughts_token_count=4,
+                cached_content_token_count=None,
             ),
             candidates=[SimpleNamespace(finish_reason="STOP")],
         )
