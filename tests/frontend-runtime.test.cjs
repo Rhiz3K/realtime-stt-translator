@@ -1170,6 +1170,27 @@ test('terminal error releases audio immediately and final cannot restore live st
   assert.equal(h.ids.history.children[1].dataset.code, 'transcription_incomplete');
 });
 
+test('a provider outage releases the microphone and leaves one history warning per missing final', async () => {
+  const h = harness({provider: 'OpenAI'});
+  const socket = await h.start();
+  await socket.message({type: 'final', en: 'First.', ru: 'Первая.'});
+  await socket.message({type: 'error', code: 'openai_unavailable'});
+  assert.equal(h.tracks[0].stopped, true);
+  assert.equal(h.worklets[0].port.closed, true);
+  const reason = h.ids.status.textContent;
+  assert.match(reason, /OpenAI.*nedostupná/);
+  for (let i = 0; i < 3; i++) {
+    await socket.message({type: 'error', code: 'translation_failed'});
+  }
+  socket.close();
+  await settle();
+  assert.equal(h.ids.status.textContent, reason);
+  assert.equal(h.ids['history-count'].textContent, '1');
+  const rows = h.ids.history.children;
+  assert.deepEqual(rows.map(row => row.dataset?.code || row.en.textContent),
+    ['translation_failed', 'translation_failed', 'translation_failed', 'First.']);
+});
+
 test('complete final pairs stay newest first beneath a separate interim', async () => {
   const h = harness();
   const socket = await h.start();

@@ -6,6 +6,8 @@ je **Web Speech** (`cs-CZ`, continuous, interim). Server dostává české
 přepisy. Správce nasazení volí Google nebo OpenAI pro překlad a pro záložní
 přepis mikrofonu. Výchozí poskytovatel je Google. API klíč zůstává na serveru.
 
+Při výběru poskytovatele pomohou [výsledky testů na české řeči](#výsledky-testů-na-české-řeči).
+
 ```text
 mikrofon → Web Speech → /ws/transcript (český interim/final)
   → jeden požadavek na překlad přes Gemini nebo GPT-6 Luna
@@ -271,21 +273,18 @@ Záložní mikrofon posílá stejné 16kHz PCM jako v režimu Google. Server jej
 průběžně převzorkuje na 24 kHz pro `gpt-live-transcribe`, s českým jazykem a
 nízkým zpožděním. Na hranici úseku nebo při Stop potvrdí zbývající audio.
 Finální text přiřadí podle `item_id` a předá ho k překladu v pořadí řeči.
-Pokud některý úsek selže, aplikace ohlásí chybu a doručí i pozdější potvrzené
-věty, jejichž pořadí poskytovatel určil.
+Pokud přepis některého úseku selže, server ihned oznámí `openai_unavailable`
+a prohlížeč uvolní mikrofon. Během dokončování relace mohou ještě přijít věty
+z již předaného audia. Aplikace je doručí v pořadí řeči.
 [Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
 
 Pro měření trvalého spojení nastavte `OPENAI_TRANSLATION_TRANSPORT=websocket`.
 Při Start se připraví společné instrukce pomocí `generate: false`. Náhledy a
 finaly používají odlišná `stream_id` a navazují na stejný přípravný požadavek.
-Při ztrátě překladového spojení server ukončí také příjem audia. Novou relaci
-lze spustit tlačítkem Start.
+Při trvalé ztrátě překladového spojení se příjem zastaví. Každá už přijatá
+finální věta má v historii svůj překlad nebo vlastní upozornění na chybějící
+překlad. Stav u mikrofonu dál ukazuje příčinu ukončení. Novou relaci spustí Start.
 [Responses WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)
-
-Stejných osm česky namluvených vět ze sady FLEURS lze v Chromiu přehrát přes
-Google, OpenAI HTTP i OpenAI WebSocket. Měření zaznamená p50/p95 do prvního
-správného páru od začátku řeči a do finálního páru od konce řeči, podíl úspěchů
-v obou jazycích a dostupnou spotřebu na minutu audia. [Postup měření](benchmarks/README.md)
 
 ### Administrace endpointů
 
@@ -328,7 +327,9 @@ Chyby mají stabilní kód bez detailů nebo API klíče:
 ```
 
 Po terminální chybě mohou dříve přijaté finaly ještě doběhnout před uzavřením.
-`translation_failed` označuje jeden chybějící final a relaci neukončuje.
+Každá zpráva `translation_failed` označuje jednu nepřeloženou potvrzenou větu,
+i když stejný text zazněl vícekrát. Při výpadku spojení OpenAI mohou tyto zprávy
+dorazit po `openai_unavailable` a před uzavřením s kódem `1011`.
 `interim_translation_failed` označuje neúspěšný náhled, neukončuje mikrofon a
 nemá retry. `transcription_incomplete` označuje neověřený konec vstupu.
 `telemetry` neobsahuje přepis ani klíče; časy, které nejsou změřené, chybí nebo
@@ -423,3 +424,129 @@ CI provádí audit runtime závislostí, pytest (včetně Node regresí nad skut
 prezentačním a audio skriptem s náhradami browser API), validaci Dockerfile a sestavení
 produkčního obrazu. V Chromiu navíc kontroluje, že měření zaznamená dvojici
 titulků viditelnou při vykreslení stránky. Testy v CI používají náhrady externích API.
+
+## Výsledky testů na české řeči
+
+Dne 29. listopadu 2026 jsme přehráli osm veřejných českých nahrávek FLEURS v reálném čase přes záložní
+cestu `/ws/audio`. Chromium měřilo, kdy divák uvidí překlad splňující předem určená významová kritéria v
+**angličtině i ruštině**. Čas prvního páru běží od začátku řeči, čas finálního páru od jejího konce.
+Oba časy začínají po otevření relace. Průběžný text může být vidět dříve, než splní obsahovou kontrolu.
+Medián (p50) a p95 počítáme z vyhovujících klipů. Sloupce s počty zahrnují všechny pokusy. Malá sada čtené
+řeči nepokrývá hlučný rozhovor. Primární Web Speech jsme měřili samostatně v Chromu. Slovní kontrola může
+vynechat platnou parafrázi. [Postup spuštění](benchmarks/README.md) ·
+[Nahrávky a hodnoticí kritéria](benchmarks/manifest.json)
+
+### Primární český přepis v Chromu
+
+Desktopový Google Chrome 158.0.8127.88 na Linuxu přehrál stejných osm klipů dvakrát přes
+nativní Web Speech (`cs-CZ`) a `/ws/transcript`. **Finální český přepis přišel v 15 z 16 relací.**
+Při prvním přehrání klipu `1827` detekovala aplikace řeč, ale do osmi sekund nedostala žádný
+výsledek (`no-results`). Ve druhém průchodu přišel finální přepis u všech osmi klipů.
+
+| Průchod | Klipy s finálním přepisem | Slovní chyby / referenční slova | WER |
+|---|---:|---:|---:|
+| První | 7/8 | 34/108 | 31,5 % |
+| Druhý | 8/8 | 20/108 | 18,5 % |
+
+V prvním průchodu připadlo 16 chyb na vynechanou větu a 18 chyb na 92 slov v doručených
+přepisech. Ve druhém průchodu jsme čas srovnali se zvukem zachyceným přímo v prohlížeči.
+První český text dorazil od začátku řeči za **0,63 s v mediánu** (p95 1,29 s).
+Finální český text dorazil od konce řeči za **1,42 s v mediánu** (p95 1,54 s).
+Všech osm pokusů druhého průchodu vstoupilo do obou výpočtů.
+
+Měření končilo českým přepisem. Pro čas do zobrazení EN a RU přes tuto primární cestu
+a pro Safari zatím chybí data. [Výsledky jednotlivých pokusů](benchmarks/results/2026-11-29-cs-web-speech.json) ·
+[Postup přehrání v prohlížeči](benchmarks/README.md#primární-web-speech-v-prohlížeči)
+
+### Záložní přepis a překlad v aplikaci
+
+Každá konfigurace prošla stejnými osmi nahrávkami dvakrát. Obě varianty OpenAI používají pro přepis
+`gpt-live-transcribe` a pro překlad `gpt-6-luna` v režimu Fast. HTTP a WebSocket v tabulce označují
+spojení **překladače**. Google používá `gemini-3.5-transcribe-live`, pro náhled `gemini-3.1-flash-lite` a
+pro finální překlad `gemini-3.5-flash-lite`.
+[Měření a spotřeba v #16](https://github.com/Rhiz3K/realtime-stt-translator/issues/16)
+
+| Konfigurace | První pár | p50 / p95 (s) | Finální pár | p50 / p95 (s) |
+|---|---:|---:|---:|---:|
+| Google Gemini | 15/16 | 3,80 / 5,19 | 14/16 | 1,64 / 1,87 |
+| OpenAI HTTP | 16/16 | 3,12 / 4,73 | 15/16 | 1,56 / 1,99 |
+| OpenAI WebSocket | 16/16 | 2,98 / 3,92 | 14/16 | 1,36 / 1,56 |
+
+První dvojice titulků byla u OpenAI vidět v mediánu za 1,41 s přes HTTP a 1,24 s přes WebSocket
+(16 relací na variantu). V tabulce je čas, kdy se v obou jazycích poprvé objevil požadovaný význam.
+V každé variantě OpenAI se zobrazil finální překlad ve všech 16 relacích a všechny řádně skončily.
+Všechny tři pokusy, které nesplnily finální kontrolu, minuly totéž ruské slovní kritérium u klipu
+`1988`. Rozdíl 15/16 proti 14/16 tak sám o sobě nevypovídá o obecné kvalitě překladu.
+U Googlu všech 16 relací skončilo chybovým stavem při
+Stop. V průchodu s úplnou diagnostikou šlo ve všech osmi případech o nepotvrzený konec audia
+(`transcription_incomplete`). Již zobrazené finální překlady se do výsledků počítají.
+
+### OpenRouter a lokální modely z Hugging Face
+
+Pro tento pokus jsme k lokální kopii aplikace připojili experimentální adaptéry. Každou kombinací prošlo
+osm klipů jednou. Srovnávací řádek OpenAI proto používá jen první průchod z #16. V nasazení lze přes
+`CAPTION_PROVIDER` zvolit Google nebo OpenAI.
+[Výsledky po jednotlivých klipech](benchmarks/results/2026-11-29-cs-captions.json)
+
+| Přepis → překlad | První pár | p50 / p95 (s) | Finální pár | p50 / p95 (s) |
+|---|---:|---:|---:|---:|
+| OpenAI WebSocket (srovnání) | 8/8 | 3,00 / 3,72 | 7/8 | 1,47 / 1,59 |
+| MAI s náhledy → GLM 5.3 Flash | 8/8 | 2,96 / 5,57 | 7/8 | 1,95 / 3,26 |
+| MAI po pauze → GLM 5.3 Flash | 8/8 | 7,41 / 8,91 | 8/8 | 2,19 / 2,61 |
+| MAI po pauze → MiMo v2.6 Flash | 8/8 | 8,44 / 9,60 | 8/8 | 3,04 / 3,38 |
+| Parakeet TDT 0.6B v3 → MiMo v2.6 Flash | 8/8 | 4,56 / 8,03 | 7/8 | 2,68 / 13,76 |
+| Nemotron 3.5 ASR Streaming 0.6B → GLM 5.3 Flash | 7/8 | 3,97 / 5,77 | 4/8 | 1,92 / 2,26 |
+| Parakeet TDT 0.6B v3 → OPUS-MT (česky → anglicky → rusky) | 7/8 | 2,30 / 5,53 | 3/8 | 1,22 / 1,29 |
+
+OpenRouter při měření přijímal soubory pro `microsoft/mai-transcribe-2`. Pro samostatný model
+`microsoft/mai-transcribe-2-streaming` vrátil HTTP 400. Varianta s náhledy proto poslala každých 2,4 s
+dosud zaznamenaný začátek řečového úseku a při jeho uzavření celý úsek. Na 61,86 s nahrávek připadlo 31
+požadavků a 129,66 s odeslaného audia (2,10×). OpenRouter za přepis vykázal 0,00397 USD. Překlad se účtuje
+zvlášť. U varianty MAI po pauze s MiMo se dva z osmi klipů po zobrazení překladu uzavřely s chybou relace.
+[Model v OpenRouteru](https://openrouter.ai/microsoft/mai-transcribe-2/providers) ·
+[Streamingová verze u Microsoftu](https://microsoft.ai/news/our-first-streaming-transcription-model/)
+
+Při samostatném přepisu celých nahrávek měl MAI 6 slovních chyb ze 108 referenčních slov (5,6 %), Whisper
+large-v3-turbo 20, lokální Parakeet 29 a Nemotron 46. Oba modely z Hugging Face běžely v INT8 na CPU. Při
+kombinaci s MiMo nebo GLM opouštěl počítač jen přepsaný text.
+[Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) ·
+[Nemotron](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
+
+Při překladu **referenčního českého textu** do obou jazyků splnil GLM kritéria u 8/8 klipů, MiMo a Qwen
+3.8 Flash u 7/8 a lokální OPUS-MT u 5/8. OpenCode Go přímý požadavek titulkové aplikace odmítl a jeho
+předplatné vyžaduje provoz typický pro kódovacího agenta.
+[Podmínky OpenCode Go](https://opencode.ai/docs/console/go/#where-can-i-use-it)
+
+### Co ukázaly testy výpadků
+
+- **Chyba přepisu během řeči.** Ve verzi `916bd5f` mohl mikrofon po chybě ještě pět sekund
+  ukazovat „Poslouchám…“. Po opravě prohlížeč dostane příčinu hned při selhání úseku,
+  uvolní mikrofon a může přijmout překlad následující, už odeslané věty.
+- **Výpadek překladového WebSocketu.** V testu obou endpointů server přijal čtyři věty.
+  Spojení vypadlo při překladu druhé. V historii zůstal první překlad a tři samostatné
+  značky chybějícího překladu. Prohlížeč obdržel jednu zprávu `openai_unavailable` před
+  uzavřením s kódem `1011`. Stejným testem prošel i výpadek během dokončování po Stop.
+  [Regrese na obou endpointech](tests/test_openai.py) · [Kontrola historie v klientu](tests/frontend-runtime.test.cjs)
+- **Stop při použití Web Speech.** Pokud rozpoznávač po stisku Stop odvolal poslední náhled a včas
+  neposlal událost `end`, klient zapsal odvolaný překlad do historie jako nepotvrzený. Když už byla
+  poslední věta dokončená, událost `no-speech` během zastavování vyvolala zbytečné varování.
+  Oba případy jsme ověřili simulací událostí v klientu. [Zpracování událostí Web Speech](app/static/web-speech.js#L86)
+
+[Úplná revize kódu, priority oprav a doporučení obou recenzentů](benchmarks/results/2026-11-29-code-review.md)
+
+### Doporučená kombinace
+
+- **Pro běžný provoz** doporučujeme `CAPTION_PROVIDER=openai` a `OPENAI_TRANSLATION_TRANSPORT=http`.
+  Primárně přepisuje prohlížeč přes Web Speech (`cs-CZ`), záložní přepis obstarává `gpt-live-transcribe`.
+  Obě cesty překládá `gpt-6-luna` Fast. Při simulovaném výpadku druhého ze čtyř překladů přes HTTP
+  aplikace označila chybějící větu a zobrazila obě následující.
+- **Pro co nejrychlejší titulky na stabilním spojení** má smysl přepnout překlad na
+  `OPENAI_TRANSLATION_TRANSPORT=websocket`. Ve dvou průchodech měl nejnižší p95 prvního i finálního
+  vyhovujícího páru. Příprava spojení však trvala v mediánu 1,21 s oproti 0,89 s u HTTP.
+  Trvalý výpadek tohoto spojení ukončí relaci. V historii u každé nepřeložené potvrzené věty
+  zůstane upozornění. K pokračování v poslechu je potřeba znovu stisknout Start.
+- **Pro experiment s OpenRouterem** vychází `microsoft/mai-transcribe-2` pro přepis a `z-ai/glm-5.3-flash`
+  pro oba překlady. Pro živý náhled adaptér každých 2,4 s znovu odeslal dosud přijatou část řečového
+  úseku. Medián prvního páru byl blízký OpenAI WebSocketu, ale p95 byl o 1,85 s delší. Pokud divák může
+  čekat na dokončení věty, odeslání až po pauze splnilo finální kontrolu u 8/8 klipů a vynechalo opakované
+  nahrávání zvuku. [Překladový model GLM](https://openrouter.ai/z-ai/glm-5.3-flash)

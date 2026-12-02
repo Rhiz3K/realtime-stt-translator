@@ -34,6 +34,20 @@ přepisu. Při nerozpoznaných referenčních slovech vypíše `inconclusive`.
 python -m benchmarks.google_turns --samples-dir /path/to/verified/fleurs
 ```
 
+## Primární Web Speech v prohlížeči
+
+Pro samostatné měření českého přepisu spusťte lokální aplikaci. Režim `benchmarks.smoke_server:app` může obsloužit překlad bez placeného API. Nativní službu Web Speech poskytuje prohlížeč. Pro každý klip otevřete novou relaci, klikněte na Start a sledujte české zprávy `interim` a `final` na `/ws/transcript`. Při pokusu o přechod na záložní `/ws/audio` tento socket zablokujte a zaznamenejte příčinu. Text potřebný pro hodnocení držte jen v paměti.
+
+```bash
+PYTHON_DOTENV_DISABLED=1 AUTH_ENABLED=false CAPTION_PROVIDER=openai \
+  python -m uvicorn benchmarks.smoke_server:app --host 127.0.0.1 --port 8000
+```
+
+- **Google Chrome.** Z ověřeného WAV vytvořte mono PCM16 při 16 kHz pomocí `prepare_wav` z `benchmarks/bench.py`. Přidejte sekundu ticha před klip a dvě sekundy za něj. Spusťte desktopový Chrome s čerstvým profilem a přepínači `--use-fake-device-for-media-stream`, `--use-fake-ui-for-media-stream` a `--use-file-for-fake-audio-capture=/absolutni/cesta/klip.wav%noloop`. Aplikace dostane zvukový track ze souboru a předá jej nativnímu `SpeechRecognition.start(track)`.
+- **Safari na macOS.** Připojte přehrávač WAV k virtuálnímu zvukovému vstupu a zvolte jej jako výchozí mikrofon systému i jako vstup pro Safari. Před povolením přístupu ověřte, že do něj jde jen zvuk přehrávače a že při pozastavení souboru ukazuje ticho. V Safari otevřete lokální aplikaci. Po Start přehrajte každý ověřený soubor jednou, vyčkejte na finální přepis nebo na chybu a poznamenejte verzi Safari, macOS a počet úspěšných klipů.
+
+Při měření v Chromu jsme kontrolovali jazyk `cs-CZ`, skutečný začátek rozpoznávání a předání zvukového tracku. Ve druhém průchodu jsme energetický průběh zachycený v prohlížeči porovnali s veřejnou nahrávkou po 20 ms. Korelace byla 0,934 až 0,987. Z takto srovnaných hodin jsme určili čas od začátku řeči do první hypotézy a od konce řeči do finálního přepisu. Slovní chybovost zahrnuje záměny, vynechání a vložení slov. Při chybějícím finálním přepisu se započítají všechna slova reference jako vynechaná. [Výsledky měření v Chromu](results/2026-11-29-cs-web-speech.json)
+
 ## Výsledky
 
 - **Latence prvního páru** měří čas od odhadnutého začátku řeči do prvního prokazatelně zobrazeného páru, ve kterém oba jazyky splní referenční kritéria. **Latence finálního páru** se počítá od odhadnutého konce řeči. Viditelnost obou jazyků (obsah, neprůhlednost, velikost písma, barva, ořez ve scrollovacích kontejnerech a zakrytí jinými prvky) se ověřuje v prvním snímku před vykreslením; čas zobrazení se zapisuje až v zanořeném `requestAnimationFrame` (konzervativní horní mez po vykreslení), aniž by byl pár viditelný v prvním snímku vyřazen kvůli nahrazení až v dalším snímku. Výstup uvádí p50, p95 a počet úspěchů z celkového počtu pokusů. Pokud kritérium nesplní žádný pokus, příslušná latence zůstane prázdná.

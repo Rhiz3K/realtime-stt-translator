@@ -78,7 +78,7 @@
     const message = detail || messages[code] || "Překlad se nepodařilo dokončit.";
     if (code === "transcription_incomplete") {
       setStatus(detail || "Zastaveno · závěr nepotvrzen", "warning");
-    } else {
+    } else if (code !== "translation_failed" || !terminalErrorReceived) {
       setStatus(message, "error");
     }
     ui.showError(code, message);

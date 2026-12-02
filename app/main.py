@@ -858,12 +858,21 @@ async def _close_audio_session(audio_session: object) -> None:
 
 
 async def _drain_translations(
-    coordinator: TranslationCoordinator, translation_task: asyncio.Task[None]
+    sender: _JsonSender,
+    coordinator: TranslationCoordinator,
+    translation_task: asyncio.Task[None],
+    reported_error: _ReportedSessionError | None,
 ) -> None:
     # The session deadline covers all admitted finals, including the extra
     # capacity used after audio Stop. An individual translation has its own timeout.
     coordinator.close()
     await translation_task
+    if (error := coordinator.connection_error()) is not None:
+        if reported_error is None:
+            reported_error = await _report_terminal_error(sender, error)
+        await coordinator.report_missing_finals()
+    if reported_error is not None:
+        raise reported_error from None
 
 
 async def _end_audio_input(audio_session: object, send_lock: asyncio.Lock) -> None:
@@ -888,7 +897,11 @@ async def _finish_audio_session(
     # turn an immediate Start/Stop into a false incomplete-transcription error.
     # note_audio() happens before sending, including sends that stall/fail.
     reported_error = None
-    if buffer.idle and terminal_error is None:
+    if terminal_error is None and getattr(audio_session, "item_failed", False):
+        # Intake stopped on a failed OpenAI turn. Release the browser microphone
+        # now while the writer and already committed successors finish normally.
+        reported_error = await _report_terminal_error(sender, OpenAIUnavailable())
+    elif buffer.idle and terminal_error is None:
         reported_error = await _report_terminal_error(
             sender, _ClientProtocolError(1001, "Audio input stopped", "audio_idle")
         )
@@ -958,11 +971,7 @@ async def _finish_audio_session(
     if reported_error is None and terminal_error is not None:
         reported_error = await _report_terminal_error(sender, terminal_error)
     await _close_audio_session(audio_session)
-    await _drain_translations(coordinator, translation_task)
-    if reported_error is not None:
-        raise reported_error from None
-    if (error := coordinator.connection_error()) is not None:
-        raise await _report_terminal_error(sender, error)
+    await _drain_translations(sender, coordinator, translation_task, reported_error)
 
 
 @asynccontextmanager
@@ -1251,11 +1260,7 @@ async def _finish_transcript_session(
         if terminal_error is not None
         else None
     )
-    await _drain_translations(coordinator, translation_task)
-    if reported:
-        raise reported
-    if (error := coordinator.connection_error()) is not None:
-        raise await _report_terminal_error(sender, error)
+    await _drain_translations(sender, coordinator, translation_task, reported)
 
 
 async def _serve_transcript_session(
