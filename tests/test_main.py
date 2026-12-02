@@ -1414,9 +1414,12 @@ def test_stalled_browser_write_and_idle_audio_are_bounded(google_client, monkeyp
         async def send_json(self, payload):
             await asyncio.Future()
 
+    async def send_ready():
+        await main._JsonSender(HangingBrowser()).send({"type": "ready"})
+
     monkeypatch.setattr(main, "_BROWSER_SEND_TIMEOUT_SECONDS", 0.015)
     with pytest.raises(WebSocketDisconnect):
-        asyncio.run(main._JsonSender(HangingBrowser()).send({"type": "ready"}))
+        asyncio.run(send_ready())
     client, fake = google_client
     monkeypatch.setattr(main, "_AUDIO_IDLE_SECONDS", 0.025)
     with client.websocket_connect(
