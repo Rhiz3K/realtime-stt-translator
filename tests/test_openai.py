@@ -1104,6 +1104,99 @@ def test_realtime_shutdown_preserves_only_confirmed_finals_in_commit_order(
         ]
 
 
+@pytest.mark.parametrize(
+    ("path", "stop_first"),
+    [("transcript", False), ("audio", False), ("audio", True)],
+    ids=["transcript", "audio", "audio-stop"],
+)
+def test_stalled_interim_reset_cancels_the_session_and_releases_the_slot(
+    openai_endpoints, monkeypatch, caplog, path, stop_first
+):
+    client, speech, responses = openai_endpoints
+    released = threading.Event()
+    audio_send_started = threading.Event()
+    finishing = threading.Event()
+    writes = []
+
+    class Slot(threading.BoundedSemaphore):
+        def release(self):
+            super().release()
+            released.set()
+
+    original_send = main.WebSocket.send
+    send_audio = OpenAIAudioSession.send_audio
+    finish = main._finish_audio_session
+    held_frame = b"\x00\x10" * 1600
+
+    async def stalled_write(websocket, message):
+        if message["type"] == "websocket.send":
+            kind = json.loads(message["text"])["type"]
+            writes.append(kind)
+            if kind in {"interim_reset", "error"}:
+                await asyncio.Event().wait()
+        elif message["type"] == "websocket.close":
+            writes.append("close")
+        await original_send(websocket, message)
+
+    async def block_audio(session, frame):
+        if frame == held_frame:
+            audio_send_started.set()
+            await asyncio.Event().wait()
+        await send_audio(session, frame)
+
+    async def track_finish(*args):
+        finishing.set()
+        await finish(*args)
+
+    slots = Slot(1)
+    monkeypatch.setattr(main, "_audio_session_slots", slots)
+    monkeypatch.setattr(main, "_BROWSER_SEND_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(main.WebSocket, "send", stalled_write)
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    if stop_first:
+        monkeypatch.setattr(main, "_AUDIO_SEND_TIMEOUT_SECONDS", 10)
+        monkeypatch.setattr(OpenAIAudioSession, "send_audio", block_audio)
+        monkeypatch.setattr(main, "_finish_audio_session", track_finish)
+
+    with client.websocket_connect(f"/ws/{path}", headers={"origin": "http://testserver"}) as ws:
+        assert next_message(ws) == {"type": "ready"}
+        try:
+            if path == "audio":
+                commit_turns(ws, speech, ["first", "draft"])
+                ws.portal.call(
+                    speech.inbound.put, transcription("first", "completed", transcript="První.")
+                )
+                ws.portal.call(speech.inbound.put, transcription("draft", "delta", delta="Návrh"))
+            else:
+                ws.send_json({"type": "final", "text": "První."})
+            assert ws.portal.call(responses.next_request, "response.create")["input"] == "První."
+            if stop_first:
+                ws.send_bytes(held_frame)
+                assert audio_send_started.wait(2)
+                ws.send_json({"type": "stop"})
+                assert finishing.wait(2)
+            if path == "audio":
+                ws.portal.call(
+                    speech.inbound.put, transcription("draft", "completed", transcript="")
+                )
+            else:
+                ws.send_json({"type": "interim", "text": ""})
+
+            # Keep the read side open. The write timeout alone must release the slot.
+            assert released.wait(2)
+            assert writes[writes.index("interim_reset"):] == ["interim_reset"]
+            assert slots.acquire(blocking=False)
+            slots.release()
+        finally:
+            ws.close()
+            assert released.wait(2)
+
+    summary = diagnostic_records(caplog)[-1]
+    assert summary["outcome"] == "client_disconnect"
+    assert summary["final_cancelled"] == 1
+    assert [r["input"] for r in responses.sent if r.get("generate") is not False] == ["První."]
+
+
 def test_stalled_caption_write_releases_audio_slot_while_confirmed_tail_is_queued(
     openai_endpoints, monkeypatch
 ):

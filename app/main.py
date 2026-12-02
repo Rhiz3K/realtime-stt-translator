@@ -563,8 +563,14 @@ class _JsonSender:
     def __init__(self, websocket: WebSocket) -> None:
         self._websocket = websocket
         self._lock = asyncio.Lock()
+        self.disconnected: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    def raise_if_disconnected(self) -> None:
+        if self.disconnected.done():
+            raise WebSocketDisconnect(code=self.disconnected.result())
 
     async def send(self, payload: dict[str, object]) -> None:
+        self.raise_if_disconnected()
         if payload.get("type") == "error":
             code = payload.get("code")
             diagnostics.event("session_error", error_code=code)
@@ -577,13 +583,29 @@ class _JsonSender:
         try:
             async with asyncio.timeout(_BROWSER_SEND_TIMEOUT_SECONDS):
                 async with self._lock:
+                    self.raise_if_disconnected()
                     await self._websocket.send_json(payload)
-        except TimeoutError:
-            raise WebSocketDisconnect(code=1006) from None
+        except (TimeoutError, WebSocketDisconnect) as exc:
+            if not self.disconnected.done():
+                code = exc.code if isinstance(exc, WebSocketDisconnect) else 1006
+                self.disconnected.set_result(code)
+            raise WebSocketDisconnect(code=self.disconnected.result()) from None
         if payload.get("type") == "ready":
             diagnostics.event("session_ready")
         elif payload.get("type") == "ended":
             diagnostics.outcome("completed")
+
+
+async def _wait_session_tasks(
+    sender: _JsonSender, tasks: set[asyncio.Future]
+) -> set[asyncio.Future]:
+    # A failed browser write ends the session even if its reader still waits
+    # and finalization is blocked on an upstream write or a paid translation.
+    done, _ = await asyncio.wait(
+        tasks | {sender.disconnected}, return_when=asyncio.FIRST_COMPLETED
+    )
+    sender.raise_if_disconnected()
+    return done
 
 
 class _ClientProtocolError(RuntimeError):
@@ -1084,12 +1106,14 @@ async def _run_audio_session(
         watched = {browser_task, upstream_task, translation_task, limit_task, stop_task}
         if coordinator.disconnected is not None:
             watched.add(coordinator.disconnected)
-        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        done = await _wait_session_tasks(sender, watched)
 
         terminal_error = coordinator.connection_error()
         if browser_task in done:
             try:
                 browser_task.result()
+            except WebSocketDisconnect:
+                raise
             except Exception as exc:
                 if exc is buffer.failure and (stop_requested.is_set() or limit_task in done):
                     terminal_error = terminal_error or _TranscriptionIncomplete()
@@ -1144,21 +1168,20 @@ async def _run_audio_session(
                 timeout=_shutdown_timeout_seconds(settings),
             )
         )
-        done, _ = await asyncio.wait(
-            {finish_task, browser_task, translation_task},
-            return_when=asyncio.FIRST_COMPLETED,
+        done = await _wait_session_tasks(
+            sender, {finish_task, browser_task, translation_task}
         )
         if browser_task in done:
             try:
                 browser_task.result()
             except WebSocketDisconnect:
-                return False
+                raise
             except Exception:
                 # A send to a closing provider is not a browser disconnect. Keep the
                 # accepted final translations and observe the real browser during drain.
                 browser_task = asyncio.create_task(_watch_browser_disconnect(websocket))
-                done, _ = await asyncio.wait(
-                    {browser_task, finish_task, translation_task}, return_when=asyncio.FIRST_COMPLETED
+                done = await _wait_session_tasks(
+                    sender, {browser_task, finish_task, translation_task}
                 )
                 if browser_task in done:
                     return False
@@ -1291,11 +1314,13 @@ async def _run_transcript_session(
         watched = {browser_task, translation_task, limit_task, stop_task}
         if coordinator.disconnected is not None:
             watched.add(coordinator.disconnected)
-        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        done = await _wait_session_tasks(sender, watched)
         terminal_error = coordinator.connection_error()
         if browser_task in done:
             try:
                 browser_task.result()
+            except WebSocketDisconnect:
+                raise
             except Exception as exc:
                 terminal_error = exc
                 browser_task = asyncio.create_task(_watch_browser_disconnect(websocket))
@@ -1319,9 +1344,7 @@ async def _run_transcript_session(
                 timeout=_shutdown_timeout_seconds(settings, audio=False),
             )
         )
-        done, _ = await asyncio.wait(
-            {browser_task, finish_task}, return_when=asyncio.FIRST_COMPLETED
-        )
+        done = await _wait_session_tasks(sender, {browser_task, finish_task})
         if browser_task in done:
             browser_task.result()
             return False
@@ -1347,6 +1370,7 @@ async def _best_effort_error(
 ) -> None:
     with suppress(Exception):
         await sender.send({"type": "error", "code": code, "recoverable": recoverable})
+    sender.raise_if_disconnected()
 
 
 async def _report_terminal_error(
@@ -1354,7 +1378,7 @@ async def _report_terminal_error(
 ) -> _ReportedSessionError:
     """Tell the UI to release its microphone before final translations drain."""
 
-    if isinstance(exc, asyncio.CancelledError):
+    if isinstance(exc, (asyncio.CancelledError, WebSocketDisconnect)):
         raise exc
     if isinstance(exc, _ClientProtocolError):
         code = exc.error_code
@@ -1427,7 +1451,10 @@ async def audio_websocket(websocket: WebSocket):
         else f"{CAPTION_PROVIDER}_audio"
     )
     with diagnostics.session(stt):
-        await _handle_audio_websocket(websocket)
+        try:
+            await _handle_audio_websocket(websocket)
+        except WebSocketDisconnect as exc:
+            diagnostics.disconnect(exc.code)
 
 
 async def _handle_audio_websocket(websocket: WebSocket):
@@ -1461,9 +1488,8 @@ async def _handle_audio_websocket(websocket: WebSocket):
                 completed = await _serve_transcript_session(websocket, sender, settings)
             else:
                 completed = await _serve_audio_session(websocket, sender, settings)
-        except WebSocketDisconnect as exc:
-            diagnostics.disconnect(exc.code)
-            return
+        except WebSocketDisconnect:
+            raise
         except _ReportedSessionError as exc:
             # Its JSON error was sent before the possibly long final drain.
             await _best_effort_close(websocket, exc.close_code, exc.reason)

@@ -28,6 +28,8 @@ Při trvalé ztrátě překladového spojení oba endpointy doručí první pře
 
 Po Stop zpracuje klient odvolání náhledu ihned, i když server nevrátí potvrzení. Při `no-speech` vyčká na konec rozpoznávání nebo na časový limit. Regresní testy pokrývají dokončenou větu i dosud nepotvrzený závěr. [Testy Stop ve Web Speech](../../tests/frontend-runtime.test.cjs)
 
+Při selhání zápisu do prohlížeče se na obou endpointech zruší rozpracované překlady a uvolní slot. Testy ověřují jediný pokus o zápis i při souběhu s čekajícím odesíláním audia po Stop. [Testy odpojení prohlížeče](../../tests/test_openai.py)
+
 ## Volba modelů
 
 Oba recenzenti doporučili **`gpt-live-transcribe` pro záložní český přepis a `gpt-6-luna` Fast přes streamované HTTP pro společný překlad do angličtiny a ruštiny**. Přes HTTP v testu výpadku selhal jeden překlad a následující dvě věty se zobrazily. Překlad přes WebSocket měl v krátkých živých relacích nižší p95. [Časy, počty úspěšných pokusů a nastavení](../../README.md#výsledky-testů-na-české-řeči)
