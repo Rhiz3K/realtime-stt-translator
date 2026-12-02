@@ -68,10 +68,11 @@ finaly doběhnou a další snímání vyžaduje stisk tlačítka Spustit. Chyba
 překladače nebo spojení se serverem také není důvod zapínat jiné STT.
 
 Stop u Web Speech zavolá `recognition.stop()` a až 3 s přijímá poslední finaly
-do `onend`. Teprve potom ukončí textový vstup a dopřeloží frontu. Pokud zůstane
-jen hypotéza, služba ohlásí chybu nebo nedoběhne včas, závěr je označen jako
-nepotvrzený. Hypotéza se nikdy nevydává za final. Při přepnutí na zálohu se
-statistiky nové relace vynulují; historie zůstane.
+do `onend`. Ticho (`no-speech`) během této lhůty nechá rozpoznávač doběhnout.
+Odvolaný průběžný náhled zmizí hned. Po skončení rozpoznávání aplikace ukončí
+textový vstup a dopřeloží frontu. Zbývající hypotéza, chyba nebo vypršení lhůty
+označí závěr jako nepotvrzený. Při přepnutí na zálohu se statistiky relace
+vynulují a historie zůstane.
 
 Dostupnost i rychlost Web Speech závisí na prohlížeči a jeho službě. Provoz
 ověřujte v cílovém prohlížeči; pouhá existence API neznamená funkční backend.
@@ -527,10 +528,10 @@ předplatné vyžaduje provoz typický pro kódovacího agenta.
   značky chybějícího překladu. Prohlížeč obdržel jednu zprávu `openai_unavailable` před
   uzavřením s kódem `1011`. Stejným testem prošel i výpadek během dokončování po Stop.
   [Regrese na obou endpointech](tests/test_openai.py) · [Kontrola historie v klientu](tests/frontend-runtime.test.cjs)
-- **Stop při použití Web Speech.** Pokud rozpoznávač po stisku Stop odvolal poslední náhled a včas
-  neposlal událost `end`, klient zapsal odvolaný překlad do historie jako nepotvrzený. Když už byla
-  poslední věta dokončená, událost `no-speech` během zastavování vyvolala zbytečné varování.
-  Oba případy jsme ověřili simulací událostí v klientu. [Zpracování událostí Web Speech](app/static/web-speech.js#L86)
+- **Stop při použití Web Speech.** Regresní testy ověřují, že odvolaný
+  náhled zmizí i bez potvrzení serveru a že po `no-speech` rozhodne o dokončení
+  událost `end` nebo časový limit. Při včasném `end` po finálním přepisu relace
+  skončí bez zbytečného varování. [Zpracování událostí Web Speech](app/static/web-speech.js#L86)
 
 [Úplná revize kódu, priority oprav a doporučení obou recenzentů](benchmarks/results/2026-11-29-code-review.md)
 

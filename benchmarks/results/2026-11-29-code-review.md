@@ -24,7 +24,9 @@ Když server nedokázal doručit prohlížeči `interim_reset`, pokusil se po st
 
 U obou nálezů s vysokou prioritou máme regresní test. Při selhání první věty dostane prohlížeč `openai_unavailable` ještě před dokončením už přijatého audia. Test poté doručí přepis druhé věty a ověří, že se její překlad zobrazil.
 
-Při trvalé ztrátě překladového spojení oba endpointy doručí první přeloženou větu a jednotlivě označí každou ze tří zbývajících včetně opakovaného textu. Testy pokrývají výpadek během poslechu i po Stop, zachování hotového překladu stejného náhledu a počet požadavků na poskytovatele. Klientský test ověřuje počet značek i zachování původní příčiny u mikrofonu. Dva nálezy s nižší prioritou čekají na opravu. [Testy OpenAI](../../tests/test_openai.py) · [Test klientského rozhraní](../../tests/frontend-runtime.test.cjs)
+Při trvalé ztrátě překladového spojení oba endpointy doručí první přeloženou větu a jednotlivě označí každou ze tří zbývajících včetně opakovaného textu. Testy pokrývají výpadek během poslechu i po Stop, zachování hotového překladu stejného náhledu a počet požadavků na poskytovatele. Klientský test ověřuje počet značek i zachování původní příčiny u mikrofonu. [Testy OpenAI](../../tests/test_openai.py) · [Test klientského rozhraní](../../tests/frontend-runtime.test.cjs)
+
+Po Stop zpracuje klient odvolání náhledu ihned, i když server nevrátí potvrzení. Při `no-speech` vyčká na konec rozpoznávání nebo na časový limit. Regresní testy pokrývají dokončenou větu i dosud nepotvrzený závěr. [Testy Stop ve Web Speech](../../tests/frontend-runtime.test.cjs)
 
 ## Volba modelů
 

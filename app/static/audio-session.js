@@ -229,7 +229,10 @@
     speech = window.createSpeechCapture({
       audioTrack: mediaStream.getAudioTracks()[0],
       onTranscript(type, text) {
-        if (!isCurrent(run, activeSocket) || stopSent || activeSocket.readyState !== WebSocket.OPEN) return;
+        if (!isCurrent(run, activeSocket) || stopSent) return;
+        // A lost reset reply must not leave a withdrawn draft in history.
+        if (phase === "draining" && type === "interim" && !text) clearInterim();
+        if (activeSocket.readyState !== WebSocket.OPEN) return;
         const message = JSON.stringify({type, text});
         const available = MAX_BUFFERED_TEXT_BYTES - activeSocket.bufferedAmount - STOP_MESSAGE.length;
         if (message.length > available || encoder.encode(message).byteLength > available) {
