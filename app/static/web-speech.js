@@ -89,16 +89,17 @@
           .map(result => result[0].transcript.trim()).join(" ").trim();
         if (next !== draft) {
           draft = next;
-          if (!stopping) onTranscript("interim", draft);
+          // A withdrawal still applies while waiting for the last finals.
+          if (!stopping || !draft) onTranscript("interim", draft);
         }
       };
       current.onerror = event => {
         if (disposed || recognition !== current) return;
+        const trackEnded = audioTrack.readyState === "ended";
+        // Let onend settle silence after the last result, including during Stop.
+        if (event.error === "no-speech" && !trackEnded) return;
         if (stopping) { finish(false); return; }
-        // Silence is not a service outage. Permission denial must never be
-        // worked around by opening a different microphone/STT path.
-        if (audioTrack.readyState === "ended") fail("track-ended");
-        else if (event.error !== "no-speech") fail(event.error);
+        fail(trackEnded ? "track-ended" : event.error);
       };
       current.onend = () => {
         if (disposed || recognition !== current) return;

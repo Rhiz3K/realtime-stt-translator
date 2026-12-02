@@ -446,6 +446,26 @@ test('Web Speech Stop accepts late final before sending Stop, without fake compl
   assert.equal(h.ids.history.children.length, 1);
 });
 
+test('no-speech after a Web Speech final waits for end and finishes without a warning', async () => {
+  const h = harness({webSpeech: true});
+  const socket = await h.start();
+  const speech = h.recognitions[0];
+  await h.click();
+  speech.result([['Hotovo.', true]]);
+  speech.error('no-speech');
+  assert.deepEqual(socket.sent.map(JSON.parse), [{type: 'final', text: 'Hotovo.'}]);
+
+  speech.end();
+  assert.deepEqual(JSON.parse(socket.sent.at(-1)), {type: 'stop'});
+  await socket.message({type: 'final', en: 'Done.', ru: 'Готово.'});
+  await socket.message({type: 'ended'});
+  assert.equal(h.ids.status.textContent, 'Zastaveno');
+  assert.equal(h.ids.history.children.length, 1);
+  assert.equal(h.ids.history.children[0].en.textContent, 'Done.');
+  assert.equal(h.tracks[0].stopped, true);
+  assert.equal(h.sockets.length, 1);
+});
+
 test('Web Speech Stop timeout or remaining hypothesis warns and never invents a final', async () => {
   for (const timeout of [true, false]) {
     const h = harness({webSpeech: true});
@@ -454,6 +474,8 @@ test('Web Speech Stop timeout or remaining hypothesis warns and never invents a 
     speech.result([['nedokončené', false]]);
     await socket.message({type: 'interim', en: 'unfinished', ru: 'не закончено'});
     await h.click();
+    speech.error('no-speech');
+    assert.deepEqual(socket.sent.map(JSON.parse), [{type: 'interim', text: 'nedokončené'}]);
     if (timeout) h.advance(3000);
     else speech.end();
     await socket.message({type: 'ended'});
@@ -464,6 +486,29 @@ test('Web Speech Stop timeout or remaining hypothesis warns and never invents a 
     assert.equal(h.ids.history.children[0].children.at(-1).en.textContent, 'unfinished');
     assert.equal(h.sockets.length, 1);
   }
+});
+
+test('Web Speech can withdraw a preview after Stop even if no reset comes back', async () => {
+  const h = harness({webSpeech: true});
+  const socket = await h.start();
+  const speech = h.recognitions[0];
+  speech.result([['návrh', false]]);
+  await socket.message({type: 'interim', en: 'Draft', ru: 'Черновик'});
+
+  await h.click();
+  speech.result([['nový návrh', false]]);
+  speech.result([]);
+  assert.equal(h.ids['live-en'].textContent, '');
+  assert.equal(h.ids['live-ru'].textContent, '');
+  await socket.message({type: 'interim', en: 'Late draft', ru: 'Поздний черновик'});
+  h.advance(3000);
+  assert.deepEqual(socket.sent.map(JSON.parse), [
+    {type: 'interim', text: 'návrh'}, {type: 'interim', text: ''}, {type: 'stop'}
+  ]);
+  await socket.message({type: 'ended'});
+  assert.equal(h.ids.history.children.length, 1);
+  assert.equal(h.ids.history.children[0].dataset.code, 'transcription_incomplete');
+  assert.equal(h.ids.history.children[0].children.length, 0);
 });
 
 test('a withdrawal received during a stalled Stop cannot be archived as an unconfirmed preview', async () => {
