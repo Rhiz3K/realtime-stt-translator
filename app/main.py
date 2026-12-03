@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote, urlparse
@@ -34,6 +34,7 @@ from fastapi.templating import Jinja2Templates
 from google import genai
 from google.genai import errors
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import Message
 
 from app import admin, diagnostics
 from app.endpoint_settings import (
@@ -739,7 +740,7 @@ class _AudioInputBuffer:
 
 
 async def _receive_browser_audio(
-    websocket: WebSocket,
+    receive: Callable[[], Awaitable[Message]],
     audio_session: object,
     stop_requested: asyncio.Event,
     send_lock: asyncio.Lock,
@@ -749,7 +750,7 @@ async def _receive_browser_audio(
     """Keep up to 32 frames (3.2 s) while the upstream transport catches up."""
     buffer = buffer or _AudioInputBuffer(audio_session)
 
-    async def receive():
+    async def read_pcm():
         while True:
             try:
                 timeout = (
@@ -758,7 +759,7 @@ async def _receive_browser_audio(
                     else _AUDIO_IDLE_SECONDS
                 )
                 async with asyncio.timeout(timeout):
-                    message = await websocket.receive()
+                    message = await receive()
             except TimeoutError:
                 if stop_requested.is_set():
                     continue
@@ -800,7 +801,7 @@ async def _receive_browser_audio(
             buffer.close()
             stop_requested.set()
 
-    reader = asyncio.create_task(receive())
+    reader = asyncio.create_task(read_pcm())
     writer = asyncio.create_task(buffer.forward(send_lock, coordinator))
     try:
         done, _ = await asyncio.wait(
@@ -1048,21 +1049,13 @@ async def _receive_openai_transcripts(
         raise OpenAIUnavailable()
 
 
-async def _serve_audio_session(
-    websocket: WebSocket, sender: _JsonSender, settings: EndpointSettings
-) -> bool:
-    async with _session_providers(settings, audio=True) as (translator, audio_session):
-        return await _run_audio_session(
-            websocket, sender, settings, translator, audio_session
-        )
-
-
 async def _run_audio_session(
     websocket: WebSocket,
     sender: _JsonSender,
     settings: EndpointSettings,
     translator: PairTranslator,
     audio_session: object,
+    receive: Callable[[], Awaitable[Message]],
 ) -> bool:
     coordinator = TranslationCoordinator(
         translator, sender.send, report=sender.send, settings=settings
@@ -1086,17 +1079,17 @@ async def _run_audio_session(
 
         translation_task = asyncio.create_task(coordinator.run())
         if CAPTION_PROVIDER == "openai":
-            receive = _receive_openai_transcripts(
+            receive_upstream = _receive_openai_transcripts(
                 audio_session, coordinator, stop_requested
             )
         else:
-            receive = _receive_google_transcripts(
+            receive_upstream = _receive_google_transcripts(
                 audio_session, coordinator, stop_requested, provider_limit
             )
-        upstream_task = asyncio.create_task(receive)
+        upstream_task = asyncio.create_task(receive_upstream)
         browser_task = asyncio.create_task(
             _receive_browser_audio(
-                websocket, audio_session, stop_requested, send_lock, coordinator, buffer
+                receive, audio_session, stop_requested, send_lock, coordinator, buffer
             )
         )
         limit_task = asyncio.create_task(wait_limit())
@@ -1206,7 +1199,7 @@ async def _run_audio_session(
 
 
 async def _receive_browser_transcripts(
-    websocket: WebSocket,
+    receive: Callable[[], Awaitable[Message]],
     sender: _JsonSender,
     coordinator: TranslationCoordinator,
     stop_requested: asyncio.Event,
@@ -1216,7 +1209,7 @@ async def _receive_browser_transcripts(
     tokens = 40.0
     updated_at = time.monotonic()
     while True:
-        message = await websocket.receive()
+        message = await receive()
         if message["type"] == "websocket.disconnect":
             diagnostics.disconnect(message.get("code"))
             return
@@ -1286,25 +1279,17 @@ async def _finish_transcript_session(
     await _drain_translations(sender, coordinator, translation_task, reported)
 
 
-async def _serve_transcript_session(
-    websocket: WebSocket, sender: _JsonSender, settings: EndpointSettings
-) -> bool:
-    """Translate Web Speech results; never create a paid Live STT connection."""
-    async with _session_providers(settings, audio=False) as (translator, _):
-        coordinator = TranslationCoordinator(
-            translator, sender.send, report=sender.send, settings=settings
-        )
-        return await _run_transcript_session(websocket, sender, coordinator)
-
-
 async def _run_transcript_session(
-    websocket: WebSocket, sender: _JsonSender, coordinator: TranslationCoordinator
+    websocket: WebSocket,
+    sender: _JsonSender,
+    coordinator: TranslationCoordinator,
+    receive: Callable[[], Awaitable[Message]],
 ) -> bool:
     settings = coordinator.settings
     stop_requested = asyncio.Event()
     translation_task = asyncio.create_task(coordinator.run())
     browser_task = asyncio.create_task(
-        _receive_browser_transcripts(websocket, sender, coordinator, stop_requested)
+        _receive_browser_transcripts(receive, sender, coordinator, stop_requested)
     )
     limit_task = asyncio.create_task(asyncio.sleep(_SESSION_MAX_SECONDS))
     stop_task = asyncio.create_task(stop_requested.wait())
@@ -1355,6 +1340,50 @@ async def _run_transcript_session(
         await _cancel_tasks(
             browser_task, translation_task, limit_task, stop_task, finish_task
         )
+
+
+async def _serve_session(websocket: WebSocket, sender: _JsonSender) -> bool:
+    audio = websocket.url.path == "/ws/audio"
+    first_read = asyncio.create_task(websocket.receive())
+    pending_read: asyncio.Task[Message] | None = first_read
+    setup_finished = False
+
+    async def receive() -> Message:
+        # Hand off the same read to the session, including any input already received.
+        nonlocal pending_read
+        if pending_read is not None:
+            read, pending_read = pending_read, None
+            return await read
+        return await websocket.receive()
+
+    async def serve() -> bool:
+        nonlocal setup_finished
+        settings, _ = await asyncio.to_thread(websocket.app.state.endpoint_settings.load)
+        async with _session_providers(settings, audio=audio) as (translator, speech):
+            setup_finished = True
+            if audio:
+                return await _run_audio_session(
+                    websocket, sender, settings, translator, speech, receive
+                )
+            coordinator = TranslationCoordinator(
+                translator, sender.send, report=sender.send, settings=settings
+            )
+            return await _run_transcript_session(websocket, sender, coordinator, receive)
+
+    session_task = asyncio.create_task(serve())
+    try:
+        # The browser can close while the provider handshake is still in flight.
+        done, _ = await asyncio.wait(
+            {first_read, session_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if first_read in done and not setup_finished:
+            message = first_read.result()
+            if message["type"] == "websocket.disconnect":
+                diagnostics.disconnect(message.get("code"))
+                return False
+        return await session_task
+    finally:
+        await _cancel_tasks(first_read, session_task)
 
 
 def _status_code_from_google_error(exc: BaseException) -> int | None:
@@ -1483,11 +1512,7 @@ async def _handle_audio_websocket(websocket: WebSocket):
         await websocket.accept()
         sender = _JsonSender(websocket)
         try:
-            settings, _ = await asyncio.to_thread(websocket.app.state.endpoint_settings.load)
-            if websocket.url.path == "/ws/transcript":
-                completed = await _serve_transcript_session(websocket, sender, settings)
-            else:
-                completed = await _serve_audio_session(websocket, sender, settings)
+            completed = await _serve_session(websocket, sender)
         except WebSocketDisconnect:
             raise
         except _ReportedSessionError as exc:

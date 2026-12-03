@@ -778,6 +778,84 @@ def next_message(ws):
     return message
 
 
+@pytest.mark.parametrize("path", ["transcript", "audio"])
+def test_disconnect_during_provider_setup_cancels_setup_and_releases_slot(
+    openai_endpoints, monkeypatch, caplog, path
+):
+    client, speech, responses = openai_endpoints
+    setup_started, setup_cancelled, released = (threading.Event() for _ in range(3))
+    starting_socket = speech if path == "audio" else responses
+    original_send = starting_socket.send
+    close_code = 1001
+
+    class Slot(threading.BoundedSemaphore):
+        def release(self):
+            super().release()
+            released.set()
+
+    async def hold_first_setup(raw):
+        if not setup_started.is_set():
+            setup_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                setup_cancelled.set()
+                raise
+        await original_send(raw)
+
+    monkeypatch.setattr(starting_socket, "send", hold_first_setup)
+    monkeypatch.setattr(main, "_audio_session_slots", Slot(1))
+    caplog.set_level(logging.INFO, logger="uvicorn.error")
+    headers = {"origin": "http://testserver"}
+    with client, client.websocket_connect(f"/ws/{path}", headers=headers) as ws:
+        assert setup_started.wait(2)
+        ws.close(code=close_code)
+        assert released.wait(2)
+        assert setup_cancelled.is_set()
+
+        # A new session can use the only paid slot immediately.
+        with client.websocket_connect(f"/ws/{path}", headers=headers) as next_ws:
+            assert next_message(next_ws) == {"type": "ready"}
+            next_ws.send_json({"type": "stop"})
+            assert next_message(next_ws) == {"type": "ended"}
+
+    records = diagnostic_records(caplog)
+    first_session = [
+        record for record in records if record["session_id"] == records[0]["session_id"]
+    ]
+    assert first_session[-1]["outcome"] == "client_disconnect"
+    assert [
+        record["close_code"]
+        for record in first_session
+        if record["event"] == "session_disconnect"
+    ] == [close_code]
+    assert not any(
+        record["event"] in {"session_ready", "session_error"} for record in first_session
+    )
+
+
+@pytest.mark.parametrize("path", ["transcript", "audio"])
+def test_startup_reader_passes_buffered_stop_to_session(openai_endpoints, monkeypatch, path):
+    client, _, responses = openai_endpoints
+    held = asyncio.Event()
+    started = threading.Event()
+    original_send = responses.send
+
+    async def hold_warmup(raw):
+        if json.loads(raw).get("generate") is False:
+            started.set()
+            await held.wait()
+        await original_send(raw)
+
+    monkeypatch.setattr(responses, "send", hold_warmup)
+    with client.websocket_connect(f"/ws/{path}", headers={"origin": "http://testserver"}) as ws:
+        assert started.wait(2)
+        ws.send_json({"type": "stop"})
+        ws.portal.call(held.set)
+        assert next_message(ws) == {"type": "ready"}
+        assert next_message(ws) == {"type": "ended"}
+
+
 def terminal_messages(ws):
     messages = []
     with pytest.raises(WebSocketDisconnect) as closed:
