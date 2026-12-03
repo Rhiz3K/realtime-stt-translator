@@ -844,10 +844,10 @@ def test_manual_boundaries_preserve_pcm_order_and_bound_marker_send(
         buffer = main._AudioInputBuffer(google)
         if endpoint_hangs:
             with pytest.raises(asyncio.TimeoutError):
-                await main._receive_browser_audio(Browser(), google, stop, lock, buffer=buffer)
+                await main._receive_browser_audio(Browser().receive, google, stop, lock, buffer=buffer)
             assert len(sent) == 4
         else:
-            await main._receive_browser_audio(Browser(), google, stop, lock, buffer=buffer)
+            await main._receive_browser_audio(Browser().receive, google, stop, lock, buffer=buffer)
             assert stop.is_set()
             assert [item["audio"].data for item in sent if "audio" in item] == frames
             assert [
@@ -1301,7 +1301,7 @@ def test_audio_recovery_burst_is_paced_in_order_before_stop():
         buffer = main._AudioInputBuffer(provider)
         start = loop.time()
         await asyncio.wait_for(
-            main._receive_browser_audio(Browser(), provider, stop, asyncio.Lock(), buffer=buffer), 3
+            main._receive_browser_audio(Browser().receive, provider, stop, asyncio.Lock(), buffer=buffer), 3
         )
         assert (
             loop.time() - start >= 0.48
@@ -1334,7 +1334,7 @@ def test_slow_upstream_caps_audio_waiting_to_be_forwarded():
         with pytest.raises(main._ClientProtocolError) as error:
             await asyncio.wait_for(
                 main._receive_browser_audio(
-                    Browser(), Provider(), asyncio.Event(), asyncio.Lock()
+                    Browser().receive, Provider(), asyncio.Event(), asyncio.Lock()
                 ),
                 1,
             )

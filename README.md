@@ -61,6 +61,8 @@ Po deseti sekundách dokončování se zobrazí možnost „Ukončit čekání�
 Bez zásahu dál dobíhají všechny přijaté finální překlady. Ruční ukončení označí
 závěr jako nepotvrzený. Odpojení zařízení nebo chyba zpracování mikrofonu také
 zastaví snímání. Pokud prohlížeč při přepnutí pozastaví zvuk, nabídne nový Start.
+Když prohlížeč zavře spojení během přípravy poskytovatele, server přípravu
+zruší a uvolní slot i před zprávou `ready`.
 
 Po tichu (`no-speech`) se běžně ukončený prázdný běh obnoví. Když uživatel
 mikrofon zamítne nebo prohlížeč rozpoznávání zruší (`aborted`), přijaté
